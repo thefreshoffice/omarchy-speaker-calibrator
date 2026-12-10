@@ -173,9 +173,22 @@ PROPOSAL = DATA / "proposed-profile.json"
 LIBRARY = DATA / "library"
 LIBRARY_INDEX = LIBRARY / "index.json"
 LIBRARY_ID = re.compile(r"[0-9a-f]{12}")
-# The calibrations of one's own kept by recency; pinned ones and ones loaded
-# from the registry come on top of these.
+# The calibrations of one's own kept by recency; pinned ones come on top of
+# these, and ones loaded from the registry are counted apart.
 LIBRARY_KEEP = 10
+# Calibrations loaded from the registry are kept by recency as well, and
+# pinning stops at a number, so the list, which rides in every status reply,
+# stays small whatever is done with it.
+LIBRARY_SHARED_KEEP = 20
+LIBRARY_PINNED_MAX = 20
+# The status reports no more rows than this, the playing and pinned ones
+# first.  The limits above keep a list below it; an older one that grew past
+# it, before they existed, is cut back by the next prune, not by reading it.
+LIBRARY_ROWS_LIMIT = 64
+# Reading the index, or rebuilding it from its directory, looks at no more
+# rows or names than this: a bound for a pathological directory, far above
+# any list the limits above allow.
+LIBRARY_SCAN_LIMIT = 4096
 LIBRARY_SOURCES = ("measured", "imported", "shared")
 # What a profile carries about its place in the list, never shared.
 LIBRARY_KEYS = ("library_id", "library_played_at")
@@ -360,9 +373,14 @@ def unit_quoted(path):
     """A path as one ExecStart argument, whatever the directory is called.
 
     Unquoted, a space splits it in two, and systemd reads a percent sign as
-    the start of a specifier and a backslash as an escape.
+    the start of a specifier, a dollar sign as a variable and a backslash as
+    an escape.  A line break would end the directive, so a path holding one is
+    refused rather than written.
     """
-    text = str(path).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    text = str(path)
+    if any(character in text for character in "\n\r\0"):
+        raise SystemExit("The plugin's folder name holds a line break; move it to a plain folder name.")
+    text = text.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
     return f'"{text}"'
 
 
@@ -1724,11 +1742,17 @@ def install_profile(profile):
 
 
 def load_profile(path):
+    """A profile, or None for anything that is not one: a missing or refused
+    file, broken JSON, or JSON of another shape, which would otherwise stop
+    every status that reads it."""
     try:
         profile = json.loads(read_text_bounded(path) or '')
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
-    if not profile.get("fit") or not profile.get("speaker", {}).get("name"):
+    if not isinstance(profile, dict):
+        return None
+    fit, speaker = profile.get("fit"), profile.get("speaker")
+    if not isinstance(fit, dict) or not fit or not isinstance(speaker, dict) or not speaker.get("name"):
         return None
     return profile
 
@@ -1746,8 +1770,9 @@ def compare_payload(profile=None):
 
 # ---- the calibration library ---------------------------------------------------
 # Every calibration that played is kept on disk, so any of them is one click
-# away: the last LIBRARY_KEEP of one's own, every pinned one, and every one
-# loaded from the registry.  Nothing runs for them and nothing is held in
+# away: the last LIBRARY_KEEP of one's own, the last LIBRARY_SHARED_KEEP loaded
+# from the registry, and every pinned one, of which there are at most
+# LIBRARY_PINNED_MAX.  Nothing runs for them and nothing is held in
 # memory.  PROFILE is the one that plays and the live copy of its entry: the
 # bass, loudness and deep-bass switches change PROFILE alone, and it is
 # written back into its entry before anything else plays.  The index holds
@@ -1813,15 +1838,36 @@ def _clean_entry(item):
     }
 
 
+class LibraryUnreadable(SystemExit):
+    """The index is there and cannot be used: nothing in the list may change."""
+
+
+LIBRARY_UNREADABLE = ("The list of calibrations cannot be read (library/index.json), so nothing in it "
+                      "was changed. Move that file away and the list is rebuilt from the calibrations "
+                      "themselves; pins are not kept, so pin again the ones to keep.")
+
+
 def _read_index():
+    """The index, or None when there is none yet.
+
+    An index that is there but refused or unreadable is not "none": rebuilding
+    over it would forget every pin, and the next prune would then delete
+    calibrations that were pinned.  So it stops every change instead.  An
+    empty file holds no pins to forget, and counts as none.
+    """
     try:
-        data = json.loads(read_text_bounded(LIBRARY_INDEX) or "null")
+        text = read_text_bounded(LIBRARY_INDEX)
+        if text is None or not text.strip():
+            return None
+        data = json.loads(text)
     except (OSError, ValueError, RecursionError):
-        return None
+        raise LibraryUnreadable(LIBRARY_UNREADABLE)
     if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
-        return None
+        raise LibraryUnreadable(LIBRARY_UNREADABLE)
     entries, seen = [], set()
-    for item in data["entries"]:
+    # Every row is read, pinned ones however old: one cut here would be
+    # written back by the next change, and its file never pruned.
+    for item in data["entries"][:LIBRARY_SCAN_LIMIT]:
         entry = _clean_entry(item)
         if entry and entry["id"] not in seen and _entry_file(entry["id"]).exists():
             seen.add(entry["id"])
@@ -1854,12 +1900,36 @@ def _store_entry(profile):
     return identifier
 
 
+def _library_files(*, first_only=False):
+    """The entry files in the library directory, by name, with a budget.
+
+    Only names are looked at, at most LIBRARY_SCAN_LIMIT of them; other files
+    lying there are passed over, not a reason to stop looking.
+    """
+    files = []
+    try:
+        with os.scandir(LIBRARY) as listing:
+            for seen, item in enumerate(listing):
+                if seen >= LIBRARY_SCAN_LIMIT:
+                    break
+                stem, _, suffix = item.name.partition(".")
+                if suffix == "json" and LIBRARY_ID.fullmatch(stem):
+                    files.append(LIBRARY / item.name)
+                    if first_only:
+                        break
+    except OSError:
+        return []
+    return sorted(files)
+
+
 def _rebuild_index():
-    """An index from the entry files alone, when the index is gone or unreadable."""
+    """An index from the entry files alone, when there is no index.
+
+    Every calibration found is listed, the most recently played first, so
+    each is still pruned by the usual rules and none is left on disk unlisted.
+    """
     entries = []
-    for file in sorted(LIBRARY.glob("*.json")):
-        if not LIBRARY_ID.fullmatch(file.stem):
-            continue
+    for file in _library_files():
         profile = load_profile(file)
         if profile is None or profile.get("library_id") != file.stem:
             continue
@@ -1926,7 +1996,7 @@ def library_entries():
         entries = _read_index()
         if entries is not None:
             return entries
-        if LIBRARY.is_dir() and any(LIBRARY_ID.fullmatch(file.stem) for file in LIBRARY.glob("*.json")):
+        if LIBRARY.is_dir() and _library_files(first_only=True):
             return _rebuild_index()
         return _migrate()
 
@@ -1945,12 +2015,15 @@ def _write_back(entries):
 
 
 def _prune(entries, playing):
-    """Drop one's own calibrations beyond the LIBRARY_KEEP most recently played."""
-    kept, own = [], 0
+    """Drop unpinned calibrations beyond the most recently played: LIBRARY_KEEP
+    of one's own, LIBRARY_SHARED_KEEP of those loaded from the registry."""
+    kept, counted = [], {"own": 0, "shared": 0}
     for entry in sorted(entries, key=lambda item: item["played_at"], reverse=True):
-        if not entry["pinned"] and entry["source"] != "shared":
-            own += 1
-            if own > LIBRARY_KEEP and entry["id"] != playing:
+        if not entry["pinned"]:
+            kind = "shared" if entry["source"] == "shared" else "own"
+            counted[kind] += 1
+            limit = LIBRARY_SHARED_KEEP if kind == "shared" else LIBRARY_KEEP
+            if counted[kind] > limit and entry["id"] != playing:
                 try:
                     _entry_file(entry["id"]).unlink()
                 except OSError:
@@ -2012,7 +2085,7 @@ def library_play(identifier):
     _store_entry(profile)
     entry["played_at"] = now
     entry["summary"] = _entry_summary(profile)
-    _write_index([entry] + [item for item in entries if item is not entry])
+    _write_index(_prune([entry] + [item for item in entries if item is not entry], identifier))
     method = activate_profile(profile)
     if profile.get("loudness_compensation") == "on":
         start_loudness_tracker()
@@ -2031,10 +2104,18 @@ def library_play(identifier):
 
 def library_pin(identifier, pinned):
     entries = library_entries()
-    _library_entry(entries, identifier)["pinned"] = bool(pinned)
+    entry = _library_entry(entries, identifier)
+    if pinned and not entry["pinned"] and sum(item["pinned"] for item in entries) >= LIBRARY_PINNED_MAX:
+        raise SystemExit(f"{LIBRARY_PINNED_MAX} calibrations are pinned already; unpin one first.")
+    entry["pinned"] = bool(pinned)
     _write_index(entries)
-    return {**status_payload(), "message": "Pinned: kept until you unpin it" if pinned
-            else "Unpinned: kept while it is among the last ten played"}
+    if pinned:
+        message = "Pinned: kept until you unpin it"
+    elif entry["source"] == "shared":
+        message = f"Unpinned: kept while it is among the last {LIBRARY_SHARED_KEEP} loaded from the registry"
+    else:
+        message = f"Unpinned: kept while it is among your last {LIBRARY_KEEP} played"
+    return {**status_payload(), "message": message}
 
 
 def library_delete(identifier):
@@ -2051,12 +2132,21 @@ def library_delete(identifier):
 
 
 def library_status(profile):
-    """The list as the panel draws it: short labels only, every string cleaned."""
+    """The list as the panel draws it: short labels only, every string cleaned.
+
+    At most LIBRARY_ROWS_LIMIT rows, in the list's order; when there are more,
+    the playing one and the pinned ones are among them before any other.
+    """
     try:
         entries = library_entries()
     except (OSError, SystemExit):
         return []
     playing = (profile or {}).get("library_id")
+    if len(entries) > LIBRARY_ROWS_LIMIT:
+        def rank(entry):
+            return 0 if entry["id"] == playing else 1 if entry["pinned"] else 2
+        shown = {entry["id"] for entry in sorted(entries, key=rank)[:LIBRARY_ROWS_LIMIT]}
+        entries = [entry for entry in entries if entry["id"] in shown]
     rows = []
     for entry in entries:
         summary = _entry_summary(profile) if entry["id"] == playing else entry["summary"]
@@ -2084,8 +2174,14 @@ def state_lock():
         yield
         return
     secure_directory(DATA)
-    descriptor = os.open(STATE_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    descriptor = os.open(STATE_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
     try:
+        # Checked on the descriptor that is locked: a FIFO, a file of another
+        # user or a second name for some other file is not this lock.
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+            raise SystemExit("The calibrator's lock file is not a plain file of its own; "
+                             f"remove {STATE_LOCK} and try again.")
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -4315,6 +4411,11 @@ def _check_section(section, what, gain_bounds=SHARE_GAIN_DB):
         raise ValueError(f"{what} has a gain outside {gain_bounds} dB")
 
 
+def _stage_count(value):
+    """One or two as a JSON integer: not true, not 2.0, not "2"."""
+    return type(value) is int and value in (1, 2)
+
+
 def valid_shared_payload(payload):
     """The document a shared file must be, or ValueError saying why not.
 
@@ -4363,10 +4464,14 @@ def valid_shared_payload(payload):
             raise ValueError(f"the high-pass corner is outside {SHARE_HIGHPASS_HZ} Hz")
         if not _within(highpass.get("q", 0.707), SHARE_HIGHPASS_Q):
             raise ValueError("the high-pass Q is out of range")
-        if highpass.get("stages", 1) not in (1, 2):
+        if not _stage_count(highpass.get("stages", 1)):
             raise ValueError("the high-pass must have one or two stages")
     if "highpass_hz" in fit and not _within(fit["highpass_hz"], SHARE_HIGHPASS_HZ):
         raise ValueError(f"the high-pass corner is outside {SHARE_HIGHPASS_HZ} Hz")
+    # The older spelling of the stage count, read when there is no highpass
+    # object: held to the same one or two.
+    if "highpass_stages" in fit and not _stage_count(fit["highpass_stages"]):
+        raise ValueError("the high-pass must have one or two stages")
     trim = fit.get("channel_trim")
     if trim:
         if not isinstance(trim, dict) or not all(
@@ -4445,9 +4550,17 @@ def _library_fingerprint(profile):
 
 
 def _library_known():
-    """The ids in the list and the filters of its entries, for shared_summary."""
+    """The ids in the list and the filters of its entries, for shared_summary.
+
+    A list that cannot be read knows nothing, and the files in Downloads are
+    still listed: the status reports the list's trouble on its own.
+    """
     ids, filters = set(), set()
-    for entry in _read_index() or []:
+    try:
+        entries = _read_index() or []
+    except (OSError, SystemExit):
+        entries = []
+    for entry in entries:
         ids.add(entry["id"])
         try:
             profile = load_profile(_entry_file(entry["id"]))
@@ -5257,10 +5370,15 @@ def status_registry():
 
 
 def status_payload():
+    library_error = None
     try:
         # The first status after an update fills the list from the old slots,
         # which writes PROFILE again; read it after that.
         library_entries()
+    except LibraryUnreadable as error:
+        # Said in the panel, or an empty list would look like every
+        # calibration and pin gone.
+        library_error = str(error)
     except (OSError, SystemExit):
         pass
     profile = load_profile(PROFILE)
@@ -5288,6 +5406,7 @@ def status_payload():
             "deepBass": (profile or {}).get("deep_bass", "off"),
             # Every calibration that can be played from the list, playing one marked.
             "library": library_status(profile),
+            "libraryError": library_error,
             "loudnessCompensation": (profile or {}).get("loudness_compensation", "off"),
             "loudnessTracker": "running" if loudness_running() else "stopped",
             "microphones": archived_microphones(),
@@ -5428,6 +5547,8 @@ def status():
               + f" · target error {errors['before']:.1f} → {errors['measured']:.1f} dB")
     if payload.get("bypass"):
         print("Calibration is switched off (bypassed); run 'bypass-toggle' to switch it on.")
+    if payload.get("libraryError"):
+        print(payload["libraryError"])
     rows = payload.get("library") or []
     if rows:
         print("Calibrations (* plays; 'library-play-json --id <id>' plays another):")

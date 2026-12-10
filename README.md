@@ -78,15 +78,18 @@ asahi-audio update replaces it.
 ### Switching calibrations
 
 Every calibration that played is kept in the **Calibrations** list: the last
-ten of your own, every one you pin, and the ones shared for your model that
-you loaded. Click a row to play it. For the same speakers only the filter's
+ten of your own you played, the last twenty shared for your model that you
+loaded, and every one you pin, up to twenty pins. Click a row to play it. For the same speakers only the filter's
 settings change, so the sound switches without stopping. A calibration for
 other speakers, or the first switch after an update, restarts the tuning,
 which costs a tick of a few hundredths of a second; only what was playing
 through the calibration is put back on it afterwards. Nothing runs or uses
 memory for the calibrations that are not playing; they are small files on
-disk. The pin keeps one past the last
-ten, and the bin deletes one that is not playing. Deep bass and the loudness
+disk. The pin keeps one past those
+limits until you unpin it, and the bin deletes one that is not playing. If
+the list itself is damaged, the panel says so and nothing in it changes until
+you move `library/index.json` away; the list is then rebuilt from the
+calibrations on disk, without their pins. Deep bass and the loudness
 compensation are switches of this machine, so they stay as they are when you
 switch.
 
@@ -557,7 +560,7 @@ created outside it and stay behind:
 | `~/.config/systemd/user/omarchy-speaker-trial.service` | only while an exported tuning is on trial; Switch off completely removes it |
 | `~/.config/pipewire/omarchy-speaker-trial.conf` | the trial's sink, same lifetime |
 | `~/.config/pipewire/omarchy-speaker-trial.conf.d/90-trial.conf` | the trial's filters, same lifetime |
-| `~/.local/share/omarchy-speaker-calibrator/` | profiles, checks, and the recorded sweeps; also `registry.json` (your answer about looking online, links to what you shared and which calibration each came from) and `registry-cache.json` (the last list for your model) |
+| `~/.local/share/omarchy-speaker-calibrator/` | profiles, checks, and the recorded sweeps; `library/` with every calibration in the list; also `registry.json` (your answer about looking online, links to what you shared and which calibration each came from) and `registry-cache.json` (the last list for your model) |
 | `~/.local/share/omarchy-speaker-calibrator/microphone-processing-restore.json` | exists only during a measurement: which microphone switches to put back |
 | `~/.local/share/omarchy-speaker-calibrator/microphone-volume-restore.json` | exists only during a measurement that lowered the microphone's input level: what to put back |
 | `~/Downloads/*.speaker-calibration.json` | calibrations you exported, or that someone gave you |

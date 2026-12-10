@@ -772,7 +772,7 @@ Panel {
       rows.push(["B", "bass shelf", root.fmt(fit.bass_shelf.frequency_hz, 0) + " Hz",
                  root.fmt(fit.bass_shelf.q, 2), "+" + root.fmt(fit.bass_shelf.gain_db, 2) + " dB"])
     var highpass = fit.highpass || {}
-    var stages = Number(highpass.stages || fit.highpass_stages || 2)
+    var stages = root.highpassStages(fit)
     var trim = fit.channel_trim
     if (trim && trim.applied)
       rows.push(["BAL", "channel trim", "wideband",
@@ -822,7 +822,7 @@ Panel {
     ]
     if (fit.highpass)
       rows.push({ key: "High-pass", value: root.fmt(fit.highpass.frequency_hz, 0) + " Hz  ·  "
-        + (Number(fit.highpass.stages) > 1 ? "4th" : "2nd") + " order  ·  "
+        + (root.highpassStages(fit) > 1 ? "4th" : "2nd") + " order  ·  "
         + (fit.highpass.knee_hz
             ? "measured knee " + root.fmt(fit.highpass.knee_hz, 0) + " Hz"
             : "no knee found, kept at the minimum") })
@@ -1055,7 +1055,7 @@ Panel {
   }
 
   // One calibration in the list.  A click on the row plays it; the pin keeps
-  // it past the last ten, and delete drops it.  The playing one is marked and
+  // it past the last ten of one's own or twenty shared, and delete drops it.  The playing one is marked and
   // cannot be deleted.
   component LibraryRow: BorderSurface {
     id: libraryRow
@@ -1219,6 +1219,19 @@ Panel {
                       2 * ((A - 1) - (A + 1) * c), (A + 1) - (A - 1) * c - root2, w)
     return biquadDb(1 + alpha * A, -2 * c, 1 - alpha * A, 1 + alpha / A, -2 * c, 1 - alpha / A, w)
   }
+  // One or two, as the graph plays it: read as highpass_settings reads it in
+  // speaker-calibrate.py (the highpass object's count when it has one, then
+  // the older field, then two; cut to a whole number and held to one or two).
+  // The count comes from a profile, which may be a shared one, and it bounds
+  // a loop here.
+  function highpassStages(fit) {
+    var highpass = fit.highpass || {}
+    var value = highpass.stages !== undefined ? highpass.stages
+              : fit.highpass_stages !== undefined ? fit.highpass_stages : 2
+    var stages = Math.trunc(Number(value))
+    if (!isFinite(stages)) return 2
+    return Math.max(1, Math.min(2, stages))
+  }
   // Every section of a fit in graph order: high-pass, optimizer shelves and
   // peaks, and the full-bass shelf.
   function eqSections(fit) {
@@ -1226,7 +1239,7 @@ Panel {
     if (!fit) return sections
     var highpass = fit.highpass || {}
     var corner = Number(highpass.frequency_hz || fit.highpass_hz || 55)
-    var stages = Number(highpass.stages || fit.highpass_stages || 2)
+    var stages = root.highpassStages(fit)
     for (var stage = 0; stage < stages; stage++)
       sections.push({ shape: "highpass", frequency: corner, q: Number(highpass.q || 0.707),
                       gain: 0, label: "HP", node: false })
@@ -1781,29 +1794,45 @@ Panel {
           PanelSeparator { foreground: root.foreground }
 
           // Every calibration that played, one click away: the last ten of
-          // one's own, the pinned ones, and the ones shared for this model.
+          // one's own, the last twenty shared for this model that were
+          // loaded, and up to twenty pinned ones.
           // A click switches live: only the filter's settings change.
           Column {
             id: libraryColumn
             readonly property var rows: service.status.library || []
+            // Set when the list cannot be read: said here, or the empty list
+            // would look like every calibration and pin gone.
+            readonly property string error: String(service.status.libraryError || "")
             property bool expanded: false
             readonly property int shown: expanded ? rows.length : Math.min(rows.length, 5)
             width: parent.width
             spacing: Style.space(6)
-            visible: rows.length > 0 || root.downloadRows().length > 0
+            visible: rows.length > 0 || error.length > 0 || root.downloadRows().length > 0
 
             PanelSectionHeader {
-              visible: libraryColumn.rows.length > 0 || root.downloadRows().length > 0
+              visible: libraryColumn.rows.length > 0 || libraryColumn.error.length > 0
+                       || root.downloadRows().length > 0
               text: "CALIBRATIONS"
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
             Text {
               textFormat: Text.PlainText
+              visible: libraryColumn.error.length > 0
+              width: parent.width
+              text: libraryColumn.error
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+            Text {
+              textFormat: Text.PlainText
               visible: libraryColumn.rows.length > 1
               width: parent.width
-              text: "Click one to play it; the sound switches live, without stopping. The last ten you played "
-                + "are kept, and pinned ones until you unpin them."
+              text: "Click one to play it; the sound switches live, without stopping. The last ten of your own "
+                + "you played are kept, the last twenty shared ones you loaded, and pinned ones, up to twenty, "
+                + "until you unpin them."
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption

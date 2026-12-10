@@ -1893,6 +1893,24 @@ class SharedCalibrationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "date", msg=repr(when)):
                 valid(shared)
 
+    def test_the_older_stage_count_is_held_to_one_or_two(self):
+        # It is read when a profile has no highpass object, and the panel's
+        # equalizer draws one section per stage.
+        valid = speaker_calibrate.valid_shared_payload
+        for stages in (1, 2):
+            shared = self.shared(); shared["profile"]["fit"]["highpass_stages"] = stages
+            valid(shared)
+        for stages in (0, 3, 10 ** 9, 2.5, "2", None, True, 1.0, 2.0):
+            shared = self.shared(); shared["profile"]["fit"]["highpass_stages"] = stages
+            with self.assertRaisesRegex(ValueError, "stages", msg=repr(stages)):
+                valid(shared)
+        # The count in the highpass object is held to the same whole numbers.
+        for stages in (True, 2.0):
+            shared = self.shared()
+            shared["profile"]["fit"]["highpass"] = {"frequency_hz": 120.0, "q": 0.707, "stages": stages}
+            with self.assertRaisesRegex(ValueError, "stages", msg=repr(stages)):
+                valid(shared)
+
     def test_files_built_to_break_the_parser_do_not_break_the_panel(self):
         crafted = {
             "deep.speaker-calibration.json": "[" * 200000,
