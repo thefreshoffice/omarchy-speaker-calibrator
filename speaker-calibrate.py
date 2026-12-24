@@ -716,6 +716,19 @@ class DeviceSilenced(ValueError):
     """A speaker or microphone is muted or at zero volume; nothing was played."""
 
 
+def refuse_headphone_port(sink):
+    """The speakers and headphone jack can share a sink. Only its active port counts."""
+    active = sink.get("active_port")
+    if not isinstance(active, str) or not active:
+        return
+    if re.fullmatch(r"analog-output-headphones(?:-[0-9]+)?", active) or any(
+        isinstance(port, dict) and port.get("name") == active
+        and str(port.get("type")).lower() in ("headphones", "headset")
+        for port in sink.get("ports") or []
+    ):
+        raise ValueError("The speaker output is using headphones. Unplug them or select the speaker port and measure again.")
+
+
 def refuse_silenced_devices(sink_names, mic_name):
     """Stop before the first probe when the sound settings already explain a silence."""
     try:
@@ -729,6 +742,7 @@ def refuse_silenced_devices(sink_names, mic_name):
             raise DeviceSilenced(
                 f"{short_label(label(sinks[name]))} {reason} in the sound settings, so nothing "
                 "was played. Unmute it or raise its volume, then measure again.")
+        refuse_headphone_port(sinks.get(name, {}))
     reason = silenced_reason(sources.get(mic_name))
     if reason:
         raise DeviceSilenced(
@@ -2180,7 +2194,7 @@ def stop_recorder(recorder):
 
 
 def record_while_playing(
-    sink_name, mic_name, channels, program, recording, lead_seconds, tail_seconds
+    sink_name, mic_name, channels, program, recording, lead_seconds, tail_seconds, *, level_sink=None
 ):
     """Record the microphone while a program plays on the selected sink."""
     command = [
@@ -2196,6 +2210,15 @@ def record_while_playing(
                                 stderr=subprocess.DEVNULL)
     try:
         time.sleep(lead_seconds)
+        # The jack can take over between probes or before the full sweep.
+        # A verification plays through the filter, so check the output behind it.
+        try:
+            sinks = pactl_json("sinks")
+        except (subprocess.CalledProcessError, ValueError, OSError):
+            sinks = []
+        for sink in sinks:
+            if sink.get("name") == (level_sink or sink_name):
+                refuse_headphone_port(sink)
         run(["pw-play", f"--target={sink_name}", str(program)])
         time.sleep(tail_seconds)
     finally:
@@ -2629,7 +2652,7 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
         write_pcm16_wave(probe_program, program, RATE)
         record_while_playing(
             sink_name, mic_name, channels, probe_program, probe_recording,
-            LEVEL_PROBE_LEAD_SECONDS, LEVEL_PROBE_TAIL_SECONDS,
+            LEVEL_PROBE_LEAD_SECONDS, LEVEL_PROBE_TAIL_SECONDS, level_sink=level_sink,
         )
         captures = read_pcm16_wave_channels(probe_recording, RATE)
         if channel != "all":
@@ -2763,7 +2786,8 @@ def _measure_at_found_level(
         program, schedule = build_measurement_signal(measurement_spec)
         write_pcm16_wave(sweeps, program, RATE)
         record_while_playing(
-            sink_name, mic_name, channels, sweeps, recording, RECORD_LEAD_SECONDS, 0.75
+            sink_name, mic_name, channels, sweeps, recording, RECORD_LEAD_SECONDS, 0.75,
+            level_sink=level_sink,
         )
         measurement = analyze_recording(
             recording,
