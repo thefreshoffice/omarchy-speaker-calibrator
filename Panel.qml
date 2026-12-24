@@ -1941,6 +1941,20 @@ Panel {
             PanelSeparator { foreground: root.foreground }
           }
 
+          Text {
+            readonly property string filterName: String((service.sinks[root.sinkIndex] || {}).smartFilter || "")
+            textFormat: Text.PlainText
+            visible: filterName !== ""
+            width: parent.width
+            text: filterName + " is linked to this output. Its processing may affect the measurement "
+              + "and combine with the calibration. Turn off optional EQ if you want to measure without it. "
+              + "Keep speaker protection on."
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+          }
+
           Button {
             width: parent.width
             text: service.busy && service.phase === "measure" ? "Measuring… keep quiet"

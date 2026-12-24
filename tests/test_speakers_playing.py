@@ -83,6 +83,41 @@ class SpeakersPlayingTests(unittest.TestCase):
         started.assert_not_called()
 
 
+class SmartFilterTests(unittest.TestCase):
+    def devices(self, target=42, group="eq", description="Speaker EQ", fail=False, **props):
+        speakers = {"index": 42, "name": SPEAKERS}
+        monitor = {"index": 43, "name": "alsa_output.pci-test.hdmi-stereo"}
+        effect = {"name": "effect", "description": description,
+                  "properties": {"filter.smart": "true", "node.link-group": "eq", **props}}
+        stream = {"sink": target, "properties": {"node.link-group": group}}
+
+        def pactl(kind):
+            if kind == "sink-inputs" and fail:
+                raise OSError
+            return {"sinks": [speakers, monitor, effect], "sources": [], "sink-inputs": [stream]}[kind]
+
+        with mock.patch.object(speaker_calibrate, "pactl_json", side_effect=pactl), \
+             mock.patch.object(speaker_calibrate, "run") as run:
+            run.return_value.stdout = ""
+            return speaker_calibrate.devices_payload()["sinks"]
+
+    def test_only_the_output_connected_to_the_smart_filter_gets_a_warning(self):
+        speakers, monitor = self.devices()
+        self.assertEqual(speakers["smartFilter"], "Speaker EQ")
+        self.assertTrue(speakers["available"])
+        self.assertFalse(monitor.get("smartFilter"))
+
+    def test_a_placeholder_description_falls_back_to_the_node_name(self):
+        self.assertEqual(self.devices(description="(null)", **{"filter.smart": "1"})[0]["smartFilter"], "effect")
+
+    def test_an_unrelated_stream_or_inactive_filter_is_not_evidence(self):
+        for options in ({"group": "other"}, {"filter.smart": "false"},
+                        {"filter.smart.disabled": "true"}, {"filter.smart.disabled": "1"},
+                        {"target": None}, {"fail": True}):
+            with self.subTest(options=options):
+                self.assertFalse(self.devices(**options)[0].get("smartFilter"))
+
+
 class PanelKeepsTheFailureTests(unittest.TestCase):
     def setUp(self):
         self.service = (Path(speaker_calibrate.__file__).parent / "Service.qml").read_text()
