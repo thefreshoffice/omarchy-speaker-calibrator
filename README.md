@@ -75,6 +75,11 @@ asahi-audio update replaces it.
    before is right under it: click it to hear it again, and click the new one
    to come back.
 
+When a WirePlumber smart filter feeds the selected output, the panel names it
+above **Calibrate speakers**. A sweep aimed at the speakers can still go
+through that filter. Leave speaker protection on. If an optional EQ should
+stay out of the calibration, turn it off and re-scan the devices first.
+
 ### Switching calibrations
 
 Every calibration that played is kept in the **Calibrations** list: the last

@@ -557,9 +557,11 @@ def listening_sink(profile=None):
     return name or VIRTUAL_SINK
 
 
-def physical_sinks():
+def physical_sinks(sinks=None):
     """Only real outputs are offered, so a calibration cannot measure itself."""
-    return [item for item in pactl_json("sinks") if is_physical_sink(item.get("name", ""))]
+    if sinks is None:
+        sinks = pactl_json("sinks")
+    return [item for item in sinks if is_physical_sink(item.get("name", ""))]
 
 
 def is_measurement_microphone(name):
@@ -737,10 +739,38 @@ def refuse_silenced_devices(sink_names, mic_name):
             "measure again.")
 
 
+def linked_smart_filters(sinks):
+    """Match a smart filter's playback stream to the sink it actually feeds."""
+    groups = {}
+    for sink in sinks:
+        props = sink.get("properties") or {}
+        group = props.get("node.link-group")
+        if (group and sink.get("name") != VIRTUAL_SINK
+                and str(props.get("filter.smart")).lower() in ("true", "1")
+                and str(props.get("filter.smart.disabled")).lower() not in ("true", "1")):
+            groups[group] = short_label(label(sink)) or short_label(sink.get("name")) or "A smart filter"
+    if not groups:
+        return {}
+    try:
+        streams = pactl_json("sink-inputs")
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        # A failed lookup should never hide the device picker.
+        return {}
+    linked = {}
+    for stream in streams:
+        group = (stream.get("properties") or {}).get("node.link-group")
+        if group in groups and stream.get("sink") is not None:
+            linked.setdefault(str(stream["sink"]), groups[group])
+    return linked
+
+
 def devices_payload():
     default_source = run(
         ["pactl", "get-default-source"], check=False, capture=True
     ).stdout.strip()
+
+    sinks = pactl_json("sinks")
+    filters = linked_smart_filters(sinks)
 
     def public(item, kind):
         name = item["name"]
@@ -762,7 +792,8 @@ def devices_payload():
         }
     return {
         "chosen": load_selection(),
-        "sinks": [public(item, "speaker") for item in physical_sinks()],
+        "sinks": [dict(public(item, "speaker"), smartFilter=filters.get(str(item.get("index"))))
+                  for item in physical_sinks(sinks)],
         "microphones": [public(item, "microphone") for item in microphones()],
     }
 
