@@ -8,7 +8,7 @@ should. In about thirty seconds, from the Omarchy bar.**
 Laptop speakers have peaks and dips of ten decibels or more, and no two
 machines are wrong in the same way. This measures yours with a microphone you
 already own, works out what to subtract, and installs a PipeWire filter that
-does it. Everything happens in the panel. Nothing needs a terminal.
+does it.
 
 ## Install
 
@@ -18,11 +18,10 @@ omarchy plugin add https://github.com/thefreshoffice/omarchy-speaker-calibrator.
 
 That is the whole installation. Omarchy asks where to put the bar widget.
 
-The filter chain uses `lsp-plugins-lv2`, which Omarchy pacstraps from its own
-package list, so it is already there. Measuring additionally needs
-`python-numpy` and `python-scipy`, which Omarchy does not ship; the panel
-notices they are absent and installs them in one press, again from Omarchy's
-own packages rather than the AUR. Nothing here needs a terminal.
+Playing a calibration needs `lsp-plugins-lv2`. Measuring also needs
+`python-numpy` and `python-scipy`. If any are missing, click **Install missing
+packages** in the panel. This opens a terminal to install them from Omarchy's
+own repositories without using the AUR.
 
 ### MacBook10,1 audio setup
 
@@ -594,14 +593,13 @@ rm -rf ~/.local/share/omarchy-speaker-calibrator
 | Package | Ships with Omarchy | Needed for |
 | --- | --- | --- |
 | `pipewire` | yes | everything |
-| `lsp-plugins-lv2` | yes | the filter chain, the limiter, loudness compensation |
+| `lsp-plugins-lv2` | not always | the filter chain, the limiter, loudness compensation |
 | `python-numpy` | no | measuring |
 | `python-scipy` | no | measuring |
 
-Only measuring waits on the two Omarchy does not ship. The panel checks all
-three and offers to install whichever are missing, so removing one by hand is
-recoverable without a terminal. The plugin uses Arch's system Python so its DSP
-environment is deterministic even when another Python is first on `PATH`.
+The panel checks all three packages and offers to install those missing.
+The plugin uses Arch's system Python so its DSP environment is deterministic
+even when another Python is first on `PATH`.
 
 ## Research basis
 

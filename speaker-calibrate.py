@@ -61,9 +61,7 @@ OPTIMIZER_NAMES = (
 # the panel can offer to install them instead of letting a press of Calibrate
 # end in a stack trace.
 MEASUREMENT_PACKAGES = ("python-numpy", "python-scipy")
-# The filter chain ends in an LV2 limiter.  Omarchy pacstraps this package from
-# its own list, so it is normally present; the check is here so that removing
-# it by hand gives a button rather than a dead end.
+# The filter chain needs the LV2 limiter even when playing a saved calibration.
 LIMITER_PACKAGE = "lsp-plugins-lv2"
 LIMITER_PROBE = Path("/usr/lib/lv2/lsp-plugins.lv2/limiter_stereo.ttl")
 
@@ -107,7 +105,7 @@ def install_measurement_support():
         **support, "started": True,
         "message": ("Installing " + " and ".join(support["missing"])
                     + " from Omarchy's own packages in a terminal window. "
-                    "When it finishes, press Calibrate."),
+                    "When it finishes, you can calibrate or play a saved calibration."),
     }
 
 
@@ -1700,13 +1698,17 @@ def restart_tuning():
         run(["pactl", "set-default-sink", VIRTUAL_SINK], check=False)
 
 
-def install_profile(profile):
+def require_limiter():
     if not LIMITER_PROBE.exists():
         raise SystemExit(
             f"The filter chain needs {LIMITER_PACKAGE}, which this machine does "
             "not have. The panel can install it for you, or run:\n"
             f"  omarchy pkg add {LIMITER_PACKAGE}"
         )
+
+
+def install_profile(profile):
+    require_limiter()
     secure_directory(DATA, repair_contents=True)
     # Into the library first: what played until now is written back to its
     # own entry, and this one is added as the one that plays.
@@ -1997,6 +1999,7 @@ def library_play(identifier):
     current = load_profile(PROFILE) or {}
     if current.get("library_id") == identifier:
         return {**status_payload(), "method": "live", "message": "That calibration is already playing."}
+    require_limiter()
     _write_back(entries)
     # Deep bass and the loudness compensation are this machine's switches,
     # not the calibration's: they stay as they are.
