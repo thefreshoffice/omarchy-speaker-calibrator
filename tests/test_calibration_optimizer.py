@@ -10,6 +10,7 @@ from unittest import mock
 import importlib.util
 import inspect
 import tempfile
+import time
 import json
 from pathlib import Path
 
@@ -2702,9 +2703,6 @@ class SessionHelper(FakeTrackerHelper):
 
     ControlSession = FakeSession
 
-    def write_controls(self, node, controls):
-        raise AssertionError("a ramp should not fork a process per step")
-
 
 class TrackerSessionTests(unittest.TestCase):
     """A ramp goes through one session instead of a process per write."""
@@ -2734,14 +2732,22 @@ class TrackerSessionTests(unittest.TestCase):
         finally:
             session.close()
 
-    def test_a_ramp_is_written_through_one_session(self):
-        self.assertTrue(self.ramp(-6.5))
+    def test_a_ramp_goes_through_one_session_and_its_last_step_reports(self):
+        sessions = []
+        opened = FakeSession.__init__
+        with mock.patch.object(FakeSession, "__init__",
+                               lambda session: (opened(session), sessions.append(session))[0]):
+            self.assertTrue(self.ramp(-6.5))
         expected = speaker_calibrate.loudness_ramp(
             speaker_calibrate.loudness_controls(-8.0, True, 1.0),
             speaker_calibrate.loudness_controls(-6.5, True, 1.0))
-        self.assertGreater(len(expected), 1)
-        self.assertEqual(FakeSession.opened, 1)
-        self.assertEqual(self.tracker.session.writes, expected)
+        self.assertGreater(len(expected), 2)
+        self.assertEqual(len(sessions), 1)
+        # Every step is streamed, the one that stays included: a stream still
+        # working through its steps then ends on the same values.  That one
+        # also has an exit code behind it.
+        self.assertEqual(sessions[0].writes, expected)
+        self.assertEqual([controls for _, controls in self.tracker.helper.writes], expected[-1:])
         self.assertEqual(self.tracker.applied_db, -6.5)
 
     def test_a_second_level_reuses_the_open_session(self):
@@ -2749,6 +2755,47 @@ class TrackerSessionTests(unittest.TestCase):
         self.tracker.applied_db = -6.5
         self.assertTrue(self.ramp(-5.0))
         self.assertEqual(FakeSession.opened, 1)
+
+    def test_a_client_that_never_stops_talking_does_not_stall_or_fail_a_write(self):
+        # An interactive pw-cli prints every object that comes and goes on the
+        # bus.  Read between ramps only, that filled its pipe and the next
+        # volume change failed; waiting for it to go quiet never ended.
+        session = speaker_calibrate.ControlSession(["/usr/bin/yes", "remote 0 added global: id 71"])
+        try:
+            started = time.monotonic()
+            for _ in range(20):
+                self.assertTrue(session.write(7, {"limiter:g_in": 1.0}))
+            self.assertLess(time.monotonic() - started, 1.5)
+        finally:
+            session.close()
+
+    def test_one_write_alone_opens_no_session(self):
+        self.tracker.applied_db = None
+        self.assertTrue(self.ramp(-20.0))
+        self.assertEqual(FakeSession.opened, 0)
+        self.assertEqual(len(self.tracker.helper.writes), 1)
+
+    def test_a_last_step_that_is_refused_is_not_taken_as_applied(self):
+        self.tracker.helper.write_controls = lambda node, controls: False
+        self.assertFalse(self.ramp(-6.5))
+        self.assertIsNone(self.tracker.node)
+        self.assertEqual(self.tracker.applied_db, -8.0)
+
+    def test_a_volume_at_zero_is_a_level_like_any_other(self):
+        at_zero = speaker_calibrate.parse_sink_volume_db(
+            "Volume: front-left: 0 /   0% / -inf dB,   front-right: 0 /   0% / -inf dB")
+        self.assertEqual(at_zero, -120.0)
+        # Unchanged has to compare as unchanged, or every event writes the controls again:
+        # minus infinity less minus infinity is not a number, and not less than anything.
+        self.tracker.helper.sink_volume_db = lambda sink: at_zero
+        self.tracker.helper.VIRTUAL_SINK = "omarchy_speaker_tuning"
+        self.tracker.wanted = lambda: True
+        self.tracker.applied_db = None
+        self.assertTrue(self.tracker._follow_volume())
+        written = len(self.tracker.helper.writes)
+        self.assertEqual((self.tracker.applied_db, written), (-120.0, 1))
+        self.assertTrue(self.tracker._follow_volume())
+        self.assertEqual(len(self.tracker.helper.writes), written)
 
     def test_a_refused_step_drops_the_session_and_reports_failure(self):
         self.tracker.session = FakeSession()

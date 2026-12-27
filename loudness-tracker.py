@@ -92,7 +92,7 @@ class Tracker:
         return self.node
 
     def write(self, node, controls):
-        """One control write; a ramp keeps one pw-cli open across its steps.
+        """One step of a ramp; the ramp keeps one pw-cli open across its steps.
 
         Without a helper that can hold a session (an older one, or the tests)
         every write stands alone as before.
@@ -136,14 +136,31 @@ class Tracker:
             # the limiter on the defaults that were audible on bass.
             timing = getattr(self.helper, "limiter_timing_controls", dict)()
             writes = [dict(target, **timing)]
+        last = len(writes) - 1
         for index, controls in enumerate(writes):
             if index:
                 time.sleep(RAMP_INTERVAL_SECONDS)
-            if not self.write(node, controls):
+            # The steps on the way are streamed through one pw-cli, which says
+            # nothing that is read.  The one that stays is written the way
+            # that reports whether it was taken; it goes down the stream as
+            # well, so that a stream still working through its steps does not
+            # have the last word with an earlier one.
+            if index < last:
+                wrote = self.write(node, controls)
+            else:
+                if self.session is not None:
+                    self.write(node, controls)
+                wrote = self.helper.write_controls(node, controls)
+            if not wrote:
                 self.node = None
                 return False
         self.applied_db = volume_db if enabled else None
         return True
+
+    def end_session(self):
+        session, self.session = self.session, None
+        if session is not None:
+            session.close()
 
     def wanted(self):
         """Whether the profile currently asks for compensation.
@@ -268,8 +285,7 @@ def main():
             # A switch may already have replaced our graph and its input gain.
             if tracker.wanted() and tracker.applied_db is not None:
                 tracker.apply(0.0, enabled=False)
-        if tracker.session is not None:
-            tracker.session.close()
+        tracker.end_session()
 
 
 if __name__ == "__main__":

@@ -11,7 +11,6 @@ import math
 import os
 import re
 import secrets
-import select as select_module
 import shlex
 import shutil
 import signal
@@ -485,6 +484,9 @@ def loudness_toggle():
     }
 
 
+SILENT_VOLUME_DB = -120.0
+
+
 def parse_sink_volume_db(text):
     """The loudest channel's volume in dB from what pactl prints.
 
@@ -502,7 +504,8 @@ def parse_sink_volume_db(text):
             levels.append(float(value.replace(",", ".")))
         except ValueError:
             continue
-    return max(levels) if levels else 0.0
+    # At zero pactl prints -inf, which no difference can be taken from.
+    return max(max(levels), SILENT_VOLUME_DB) if levels else 0.0
 
 
 def sink_volume_db(name):
@@ -1522,47 +1525,40 @@ class ControlSession:
     and that costs more than the write itself: about twenty milliseconds here.
     A ramp meant to step every ``RAMP_INTERVAL_SECONDS`` was really stepping at
     that plus a spawn, and one key press opened and closed a client per step.
-    This streams the steps into one client and waits for each answer, so they
-    stay spaced instead of queueing up and landing together.
+    This streams the steps into one client instead.
+
+    Nothing it says is read.  An interactive pw-cli also prints every object
+    that comes and goes on the bus, for as long as it lives.  Read only while
+    a ramp was written, that filled its pipe between two ramps and stalled it,
+    so the next volume change failed; and waiting for it to go quiet, to know
+    it had connected, never ended on a busy bus.  What has to be known to have
+    landed, the last step of a ramp and any write that stands alone, goes
+    through ``write_controls``, which has an exit code.
     """
 
-    QUIET_SECONDS = 0.005
+    # A command sent before the remote is connected is refused as an unknown global.
+    CONNECT_SECONDS = 0.15
 
     def __init__(self, argv=None):
         self.argv = list(argv or ["pw-cli"])
         self.process = None
 
-    def _answer(self, quiet=QUIET_SECONDS):
-        """What pw-cli says back, read until it goes quiet."""
-        said = b""
-        deadline = time.monotonic() + 0.5
-        while select_module.select([self.process.stdout], [], [], quiet)[0]:
-            if len(said) >= 65536 or time.monotonic() >= deadline:
-                return "Error: pw-cli response limit exceeded"
-            chunk = os.read(self.process.stdout.fileno(), 65536)
-            if not chunk:
-                return "Error: pw-cli disconnected"
-            said += chunk
-        return said.decode(errors="replace")
-
     def _start(self):
         self.close()
         try:
             self.process = subprocess.Popen(
-                self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, bufsize=0)
+                self.argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, bufsize=0)
         except OSError:
             return False
-        # The greeting and the prompt arrive before the remote is connected,
-        # and a command sent with them is refused as an unknown global.
-        # Reading until it goes quiet is what connected looks like.
-        if self._answer(quiet=0.05).startswith("Error: pw-cli"):
+        time.sleep(self.CONNECT_SECONDS)
+        if self.process.poll() is not None:
             self.close()
             return False
         return True
 
     def write(self, node_id, controls):
-        """Stream one write; False when pw-cli refused it."""
+        """Stream one step; False when there is no pw-cli to take it."""
         if self.process is None or self.process.poll() is not None:
             if not self._start():
                 return False
@@ -1575,11 +1571,7 @@ class ControlSession:
         except (BrokenPipeError, OSError, ValueError):
             self.close()
             return False
-        # A refusal on the answer stands in for the exit code write_controls
-        # reads; the two start-up complaints that are not refusals say so.
-        return not any(
-            line.startswith("Error:") and "unsupported type" not in line
-            for line in self._answer().splitlines())
+        return True
 
     def close(self):
         process, self.process = self.process, None
@@ -1590,7 +1582,6 @@ class ControlSession:
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             process.wait(timeout=2)
         process.stdin.close()
-        process.stdout.close()
 
 
 def apply_controls_live(controls):
