@@ -50,7 +50,7 @@ class ClientTestCase(unittest.TestCase):
         data.mkdir(mode=0o700)
         self.data = data
         for name, value in (("DATA", data), ("REGISTRY_STATE", data / "registry.json"),
-                            ("REGISTRY_CACHE", data / "registry-cache.json"),
+                            ("REGISTRY_CACHE", data / "registry-cache.json"), ("STATE_LOCK", data / "lock"),
                             ("PROFILE", data / "active-profile.json"), ("PROPOSAL", data / "proposed-profile.json"),
                             ("VERIFICATION", data / "verification.json")):
             patch = mock.patch.object(speaker_calibrate, name, value)
