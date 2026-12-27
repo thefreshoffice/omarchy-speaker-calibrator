@@ -152,7 +152,7 @@ class CalibrationOptimizerTests(unittest.TestCase):
         from calibration_optimizer import _boost_decision
         f = self.frequencies
         m = self.measurement(self.rolled_off(250))
-        m["channels"][1]["harmonic_bands_db"] = {"bass": -27.5}
+        m["channels"][1]["harmonic_bands_db"] = {"bass": -15.0}
         result = optimize_peq(m, "neutral", internal_mic=False, bass="full")
         self.assertEqual(result["bass_protection"]["shelf_cap_db"], 1.5)
         for name, variant in result["variants"].items():
@@ -166,18 +166,36 @@ class CalibrationOptimizerTests(unittest.TestCase):
         self.assertFalse(allowed(300))  # tuning window reaches the affected band
         self.assertTrue(allowed(1000))
 
-    def test_incomplete_bass_evidence_blocks_shelf_and_low_boosts(self):
+    def test_incomplete_bass_evidence_blocks_low_boosts_but_not_the_shelf(self):
         measurement = self.measurement(self.rolled_off(250))
         measurement["channels"][1]["harmonic_bands_db"].clear()
         result = optimize_peq(measurement, "neutral", internal_mic=True, bass="full")
         self.assertFalse(result["measurement_evidence"]["bass_complete"])
         self.assertLess(result["measurement_evidence"]["trusted_percent"], 100)
-        self.assertEqual(result["bass_shelf"]["gain_db"], 0)
+        self.assertEqual(result["bass_shelf"]["gain_db"], 3.0)
         for option, variant in result["variants"].items():
             if option.startswith("full/"):
-                self.assertEqual(variant["bass_shelf"]["gain_db"], 0)
+                self.assertEqual(variant["bass_shelf"]["gain_db"], 3.0)
         self.assertTrue(all(d["harmonic_allowance"] == 0 for d in result["boost_decisions"]
                             if d["center_hz"] <= 250))
+
+    def test_the_shelf_gives_way_only_to_clear_distortion(self):
+        from calibration_optimizer import shelf_allowance
+        # A Slimbook Executive 14 with a USB microphone: no bass reading, and
+        # 10 percent in the band above it.
+        self.assertGreater(shelf_allowance({"low_mid": -19.62, "mid": -27.6}, 423.8), 0.95)
+        self.assertEqual(shelf_allowance({}, 424), 1.0)
+        self.assertEqual(shelf_allowance({"bass": -27.5}, 424), 1.0)
+        self.assertAlmostEqual(shelf_allowance({"bass": -15}, 424), 0.5)
+        self.assertEqual(shelf_allowance({"bass": -9}, 424), 0.0)
+        self.assertEqual(shelf_allowance({"mid": -5}, 424), 1.0)   # above the shelf
+
+    def test_the_shelf_keeps_half_its_lift_at_full_volume(self):
+        fit = optimize_peq(self.measurement(self.rolled_off(250)), "neutral",
+                           internal_mic=False, bass="full")
+        gains = [speaker_calibrate.dynamic_bass_controls(fit, volume)["bs_l:Gain"]
+                 for volume in (-20.0, -3.0, -1.5, 0.0)]
+        self.assertEqual(gains, [3.0, 3.0, 2.25, 1.5])
 
     def test_unreliable_capture_changes_the_trusted_fraction(self):
         m = self.measurement(self.rolled_off(250), uncertainty=3)
@@ -196,7 +214,7 @@ class CalibrationOptimizerTests(unittest.TestCase):
         fit = optimize_peq(m, "neutral", internal_mic=True, bass="full")
         profile = {"fit": fit, "measurement": m, "loudness_compensation": "off"}
         self.assertTrue(h.needs_volume_tracker(profile))
-        for volume, gain in ((-18, 3), (-9, 3), (-4.5, 1.5), (0, 0), (3, 0)):
+        for volume, gain in ((-18, 3), (-3, 3), (-1.5, 2.25), (0, 1.5), (3, 1.5)):
             controls = h.graph_controls(fit, sink_volume_db=volume)
             self.assertEqual(controls["bs_l:Gain"], gain)
             self.assertEqual(controls["bs_r:Gain"], gain)

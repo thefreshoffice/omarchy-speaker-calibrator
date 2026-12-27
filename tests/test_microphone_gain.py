@@ -237,6 +237,34 @@ class LevelSearchWithGainTests(GainTestCase):
             with self.assertRaisesRegex(ValueError, "compressed"):
                 speaker_calibrate.check_probe_quality(weak)
 
+    def test_retry_runs_when_the_chosen_level_was_never_played_exactly(self):
+        # Seen on a Slimbook Executive 14: a noisy first probe read as
+        # compression, and the search settled 0.36 dB away from its last probe.
+        from calibration_dsp import LevelSearchPolicy, level_linearity
+
+        def settled():
+            return dict(search("converged", -20.88, [
+                {"level_dbfs": -24.0, "peak_dbfs": -9.5, "loud_rms_dbfs": -23.6,
+                 "prominence_db": 10.6, "clipped_samples": 0},
+                {"level_dbfs": -20.52, "peak_dbfs": -5.6, "loud_rms_dbfs": -28.5,
+                 "prominence_db": 19.9, "clipped_samples": 0}]),
+                linearity={"verdict": "compressed"}, level_bounds_dbfs=[-36.0, -6.0])
+
+        for slope, verdict in ((1.0, "linear"), (0.3, "compressed")):
+            played = []
+
+            def probe(level):
+                played.append(round(level, 2))
+                rms = -24.0 + slope * (level + 20.52)
+                return dict(loud_rms_dbfs=rms, prominence_db=20, clipped_samples=0,
+                            peak_dbfs=rms + 10, background_rms_dbfs=-40)
+            found = settled()
+            with (mock.patch.object(speaker_calibrate, "LevelSearchPolicy", LevelSearchPolicy, create=True),
+                  mock.patch.object(speaker_calibrate, "level_linearity", level_linearity, create=True)):
+                speaker_calibrate.confirm_weak_probe(found, probe)
+            self.assertEqual(played, [-26.52, -20.52])      # never louder than already played
+            self.assertEqual(found["linearity"]["verdict"], verdict)
+
     def test_a_hot_microphone_is_turned_down_until_the_search_settles(self):
         found, during = self.find([search("background-too-loud"), search("converged", -32.0, [
             {"level_dbfs": -24.0, "clipped_samples": 40, "prominence_db": 20.0},

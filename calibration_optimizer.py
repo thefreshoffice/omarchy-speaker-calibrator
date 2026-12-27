@@ -870,6 +870,25 @@ def harmonic_allowance(bands, low_hz, high_hz):
     return min(1.0, max(0.0, (-20.0 - worst) / 15.0))
 
 
+# The optional shelf is the listener's own choice, made to help small speakers.
+# It takes clearly audible distortion to reduce it: 10 percent starts, about 30
+# percent withholds it.  An unreadable band is not evidence of distortion.
+SHELF_HARMONICS_FULL_DB = -20.0
+SHELF_HARMONICS_NONE_DB = -10.0
+# Near full volume the shelf eases back, but keeps part of its lift: laptop
+# speakers are often played there, and that is where they sound thin.
+SHELF_TAPER_START_DB = -3.0
+SHELF_TAPER_FLOOR = 0.5
+
+
+def shelf_allowance(bands, corner_hz):
+    """Fraction of the optional bass shelf that the measured harmonics allow."""
+    worst = max((value for name, value in bands.items()
+                 if HARMONIC_BANDS[name][0] <= corner_hz), default=-120.0)
+    span = SHELF_HARMONICS_NONE_DB - SHELF_HARMONICS_FULL_DB
+    return min(1.0, max(0.0, (SHELF_HARMONICS_NONE_DB - worst) / span))
+
+
 def measurement_evidence(measurement, frequencies, confidence, valid, internal_mic):
     """Report observable support for this fit, independent of the registry score."""
     channels = measurement.get("channels", [])
@@ -1381,8 +1400,8 @@ def optimize_peq(
     evidence = measurement_evidence(measurement, frequencies, confidence, valid, internal_mic)
     bands = harmonic_bands(measurement.get("channels", []))
     shelf_corner = bass_shelf(safe_boost_floor, "full", highpass["frequency_hz"])["frequency_hz"]
-    bass_cap = round(BASS_SHELF_DB * harmonic_allowance(bands, 0, shelf_corner), 2)
-    if not evidence["bass_complete"] or evidence["linearity"] in ("compressed", "expanded"):
+    bass_cap = round(BASS_SHELF_DB * shelf_allowance(bands, shelf_corner), 2)
+    if evidence["linearity"] in ("compressed", "expanded"):
         bass_cap = 0.0
     boost_decisions = [
         _boost_decision(
@@ -1654,7 +1673,8 @@ def optimize_peq(
         "boost_decisions": boost_decisions,
         "measurement_evidence": evidence,
         "bass_protection": {"harmonic_bands_db": bands, "shelf_cap_db": bass_cap,
-                            "taper_start_db": -9.0},
+                            "taper_start_db": SHELF_TAPER_START_DB,
+                            "taper_floor": SHELF_TAPER_FLOOR},
         "headroom_db": headroom_db,
         "boost_budget": boost_budget,
         "highpass": highpass,

@@ -431,8 +431,9 @@ def dynamic_bass_controls(fit, volume_db):
     shelf = fit.get("bass_shelf") or {}
     if not fit.get("bass_protection") or float(shelf.get("gain_db", 0)) <= 0:
         return {}
-    start = fit["bass_protection"].get("taper_start_db", -9.0)
-    fraction = min(1.0, max(0.0, float(volume_db) / start))
+    start = fit["bass_protection"].get("taper_start_db", -3.0)
+    floor = fit["bass_protection"].get("taper_floor", 0.0)
+    fraction = floor + (1.0 - floor) * min(1.0, max(0.0, float(volume_db) / start))
     gain = round(float(shelf["gain_db"]) * fraction, 3)
     return {"bs_l:Gain": gain, "bs_r:Gain": gain}
 
@@ -2245,8 +2246,12 @@ _STATE_LOCK_HELD = False
 
 
 @contextlib.contextmanager
-def state_lock():
-    """Hold the one lock that every change takes, or say that one is running."""
+def state_lock(wait_seconds=0.0):
+    """Hold the one lock that every change takes, or say that one is running.
+
+    ``wait_seconds`` lets a short holder finish first: the volume tracker takes
+    the lock for the fraction of a second that a ramp lasts.
+    """
     global _STATE_LOCK_HELD
     if _STATE_LOCK_HELD:
         yield
@@ -2254,10 +2259,16 @@ def state_lock():
     secure_directory(DATA)
     descriptor = os.open(STATE_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SystemExit("Another change to the calibration is running; try again when it has finished.")
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise SystemExit(
+                        "Another change to the calibration is running; try again when it has finished.")
+            time.sleep(0.01)
         _STATE_LOCK_HELD = True
         try:
             yield
@@ -3004,10 +3015,12 @@ def nonlinear_probe(search):
 
 def confirm_weak_probe(search, run_probe):
     """Distinguish a noisy first probe from compression at the chosen level."""
-    loud = search["selected_level_dbfs"]
-    if not any(item["level_dbfs"] == loud and not item["clipped_samples"]
-               for item in search["attempts"]):
+    # A converged search proposes a level next to the one it last played, so
+    # repeat the nearest clean probe rather than expecting an exact match.
+    clean = [item["level_dbfs"] for item in search["attempts"] if not item["clipped_samples"]]
+    if not clean:
         return
+    loud = min(clean, key=lambda level: abs(level - search["selected_level_dbfs"]))
     quiet = loud - 6.0
     if quiet < search["level_bounds_dbfs"][0]:
         return
@@ -3168,7 +3181,7 @@ def profile_from_measurement(
             "makeup_gain_db": fit_payload["makeup_db"] if fit_payload else 0,
             "boost_policy": "Cuts are preferred; any boost must be broad, reliable, and improve a held-out repeat.",
             "loudness_policy": "Make-up gain pays back part of the loudness the cuts removed, never more than 6 dB; the -1 dBFS limiter absorbs the peaks.",
-            "bass_policy": "Fuller bass adds up to 3 dB with reserved headroom. It tapers above -9 dB playback volume.",
+            "bass_policy": "Fuller bass adds up to 3 dB with reserved headroom. It eases to half of that between -3 dB and full playback volume.",
         },
         "measurement": measurement,
         "quality": quality,
@@ -4921,7 +4934,8 @@ def valid_shared_payload(payload):
     if protection is not None and (
         not isinstance(protection, dict)
         or not _within(protection.get("shelf_cap_db"), (0.0, 3.0))
-        or protection.get("taper_start_db") != -9.0
+        or not _within(protection.get("taper_start_db"), (-9.0, -1.0))
+        or not _within(protection.get("taper_floor", 0.0), (0.0, 1.0))
     ):
         raise ValueError("the bass protection settings are out of range")
     for key in ("bass_shelf", "low_shelf", "high_shelf"):
@@ -5914,7 +5928,7 @@ def wizard():
     answer = input("Choose [f]lat (recommended) or [w]arm? [f]: ").strip().lower()
     voicing = "warm" if answer.startswith("w") else "neutral"
     print("\nBass:\n  Normal: the measured correction only."
-          "\n  Full: up to +3 dB at the speaker's knee, tapering to zero at maximum volume.")
+          "\n  Full: up to +3 dB at the speaker's knee, easing back near maximum volume.")
     answer = input("Choose [n]ormal (recommended) or [f]ull? [n]: ").strip().lower()
     bass = "full" if answer.startswith("f") else "normal"
     print("\nLoudness:\n  Protected: cleanest; the cuts make the speaker a little quieter."
@@ -6140,8 +6154,12 @@ def main():
     if command in READ_ONLY_COMMANDS:
         dispatch(args, command)
         return
-    with state_lock():
+    with state_lock(COMMAND_LOCK_WAIT_SECONDS):
         dispatch(args, command)
+
+
+# Longer than the volume tracker's longest ramp, far shorter than a measurement.
+COMMAND_LOCK_WAIT_SECONDS = 1.5
 
 
 # Commands that change nothing a second run could trip over, and so run

@@ -16,7 +16,7 @@ resubscribing after every change: restarting it each time leaves a window in
 which a volume move is missed, and a missed move leaves the wrong contour
 applied until the next one.
 
-It also fades the optional bass shelf toward unity at high volume, even when
+It also eases the optional bass shelf back near full volume, even when
 loudness compensation is off. It writes the compensator's controls and one gain downstream of it, the
 limiter's input gain, which pays back the attenuation the contour comes with.
 That gain is never invented here: it is the calibrated value from the profile

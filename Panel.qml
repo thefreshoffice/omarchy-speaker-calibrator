@@ -765,7 +765,7 @@ Panel {
         ? "120–250 Hz · insufficient signal for both speakers"
         : root.fmt(bands.bass, 1) + " dB relative to the fundamental at 120–250 Hz" })
       rows.push({ key: "Fuller bass limit", value: "+" + root.fmt(protection.shelf_cap_db, 2)
-        + " dB · fades above −9 dB speaker volume" })
+        + " dB · eases back near maximum speaker volume" })
     }
     if (Number(m.excluded_sweeps || 0) > 0)
       rows.push({ key: "Discarded sweeps", value: String(m.excluded_sweeps) })
@@ -1806,13 +1806,11 @@ Panel {
               description: !root.bassProtection ? (root.canUpgradeBass
                 ? "Fixed lift. Refit under Tune the fit to enable volume protection."
                 : "Fixed lift. Measure again to enable volume protection.")
-                : root.measurementEvidence && !root.measurementEvidence.bass_complete
-                  ? "No extra boost. The mic could not resolve bass harmonics on both speakers."
-                : Number(root.bassProtection.shelf_cap_db) === 0 ? "The measured response limits bass boost to zero."
+                : Number(root.bassProtection.shelf_cap_db) === 0 ? "No extra boost. The measurement showed too much distortion or an unreliable mic."
                 : root.bassMode === "full" && service.status.loudnessTracker === "stopped"
                   ? "Volume tracking is stopped. The bass lift stays fixed."
                 : "Up to +" + Number(root.bassProtection.shelf_cap_db).toFixed(1)
-                  + " dB. Fades out as speaker volume approaches maximum."
+                  + " dB. Eases back near maximum speaker volume."
               checked: root.bassMode === "full"
               enabled: !service.working
               foreground: root.foreground

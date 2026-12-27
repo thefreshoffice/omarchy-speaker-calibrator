@@ -308,8 +308,8 @@ Voicing and channel balance change the fit itself, so after changing either a
 and plays the result, and what played before stays in the list.
 
 **Fuller bass** reserves headroom for up to 3 dB of lift above the
-high-pass corner. The shelf keeps its full fitted gain through −9 dB of
-physical speaker volume, then fades to zero at 0 dB. The volume tracker
+high-pass corner. The shelf keeps its full fitted gain through −3 dB of
+physical speaker volume, then eases to half of it at 0 dB. The volume tracker
 does this even with **Loudness** off. Earlier profiles keep their original
 fixed shelf until you refit or measure again. A standalone vendor export has
 no volume tracker and keeps the fitted shelf fixed.
@@ -319,9 +319,11 @@ in four bands from 120 Hz to 6 kHz. A band needs at least two strong frames
 in each of at least two clean sweeps. The optimizer uses the worse speaker
 in each band. Between −35 and −20 dB of harmonic residual it progressively
 reduces the allowed boost for filters whose tuning range touches that band.
-At −20 dB or higher it skips those boosts. The same rule caps the optional
-shelf below its corner. If either speaker lacks a reliable bass reading at
-any position, the shelf and boosts reaching below 250 Hz are withheld.
+At −20 dB or higher it skips those boosts. If either speaker lacks a
+reliable bass reading at any position, boosts reaching below 250 Hz are
+withheld. The optional shelf is your own choice, so it has a more generous
+limit: harmonics below its corner reduce it from −20 dB and withhold it at
+−10 dB. A missing bass reading, common on small speakers, does not reduce it.
 These thresholds are conservative fitting rules. The reading includes the
 microphone and room, and cannot establish the speaker’s maximum clean output.
 No extra sweeps are needed for this estimate.

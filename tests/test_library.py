@@ -261,6 +261,22 @@ class RefusalTests(LibraryTestCase):
             with helper.state_lock():
                 pass
 
+    def test_a_command_outlasts_the_volume_trackers_ramp(self):
+        import fcntl
+        import threading
+        other = os.open(helper.STATE_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, other)
+        fcntl.flock(other, fcntl.LOCK_EX)
+        release = threading.Timer(0.1, fcntl.flock, (other, fcntl.LOCK_UN))
+        release.start()
+        self.addCleanup(release.join)
+        with helper.state_lock(helper.COMMAND_LOCK_WAIT_SECONDS):
+            pass
+        fcntl.flock(other, fcntl.LOCK_EX)              # a long holder is still reported
+        with self.assertRaisesRegex(SystemExit, "Another change"):
+            with helper.state_lock(0.05):
+                pass
+
 
 class TextStatusTests(unittest.TestCase):
     def test_the_terminal_status_lists_the_calibrations(self):

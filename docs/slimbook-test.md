@@ -69,7 +69,8 @@ omarchy plugin enable thefreshoffice.speaker-calibrator --section right
    setup unchanged for the second set of sweeps. Record the verdict, score
    out of 100 and measured target error. An inconclusive check needs a
    retry. The confidence percentage shows how much of the measured range
-   supports correction. Missing bass data holds back bass boost.
+   supports correction. Missing bass data holds back
+   automatic bass boosts, but not the **Fuller bass** switch.
 6. Save a local report from the extracted folder before changing settings
    or selecting a different profile.
 
