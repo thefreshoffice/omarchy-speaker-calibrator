@@ -167,6 +167,11 @@ of open audio streams, because a player that is paused without closing its
 stream looks the same as one that plays, and it does not leave it to the
 microphone, which cannot tell quiet music from a fan.
 
+On laptops where the speakers and headphone jack share an output, the plugin
+checks the active port before each probe and sweep playback. If it reports
+headphones, unplug them and start again. Keep them unplugged while measuring,
+as switching ports cannot stop a sweep already playing.
+
 Setting levels is the plugin's job, the microphone's as much as the speakers'.
 A built-in microphone is often left at full input gain, where the
 preamplifier's own hiss and the rumble below the measured band read as a loud
