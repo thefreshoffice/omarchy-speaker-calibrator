@@ -346,7 +346,15 @@ def locate_repeated_direct_sound(impulses: list[np.ndarray], rate: int, nominal_
     reach = int(round(REPEAT_ALIGNMENT_SECONDS * rate))
     low = max(reach, nominal_index - int(round(0.005 * rate)) - reach)
     high = min(impulses[0].size - reach, nominal_index + int(round(0.03 * rate)) + reach)
-    reference = impulses[0][low:high]
+    # Lined up on the arrivals alone, as the cleanest repeat shows them.  The
+    # rest of the window is noise: left in, it lines up with the noise of
+    # the other repeats better than one arrival does, and in hiss the gates
+    # then landed milliseconds off.
+    windows = [np.abs(impulse[low:high]) for impulse in impulses]
+    cleanest = max(range(len(impulses)),
+                   key=lambda index: float(np.max(windows[index])) / (float(np.sqrt(np.mean(windows[index] ** 2))) or 1.0))
+    reference = np.where(windows[cleanest] >= DIRECT_SOUND_SHARE * np.max(windows[cleanest]),
+                         impulses[cleanest][low:high], 0.0)
     lags = [int(np.argmax(signal.correlate(impulse[low - reach:high + reach], reference, mode="valid"))) - reach
             for impulse in impulses]
     common = np.median(np.vstack([np.roll(impulse, -lag) for impulse, lag in zip(impulses, lags)]), axis=0)

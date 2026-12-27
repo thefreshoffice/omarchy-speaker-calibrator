@@ -764,6 +764,30 @@ class RepeatedDirectSoundTests(unittest.TestCase):
         impulses = self.impulses((3.0, 3.0, 3.0))
         self.assertEqual(calibration_dsp.locate_repeated_direct_sound(impulses, self.RATE, 2400), [2433] * 3)
 
+    def hissing(self, levels, shifts=(0, 7, -5), seed=3):
+        generator = np.random.default_rng(seed)
+        found = []
+        for level, shift in zip(levels, shifts):
+            impulse = generator.normal(0.0, level, 8192)
+            impulse[2400 + shift] += 1.0
+            found.append(impulse)
+        return found
+
+    def test_hiss_does_not_move_the_gate(self):
+        # Lined up on whole windows, the noise of one repeat fitted the noise
+        # of the next better than the one arrival did, and gates landed
+        # milliseconds off: in a microphone's own hiss, long before a room's.
+        for seed in range(8):
+            impulses = self.hissing((0.12, 0.12, 0.12), seed=seed)
+            self.assertEqual(calibration_dsp.locate_repeated_direct_sound(impulses, self.RATE, 2400),
+                             [2400, 2407, 2395], seed)
+
+    def test_a_first_repeat_drowned_in_noise_is_not_what_the_others_are_lined_up_on(self):
+        for seed in range(8):
+            impulses = self.hissing((0.45, 0.05, 0.05), seed=seed)
+            found = calibration_dsp.locate_repeated_direct_sound(impulses, self.RATE, 2400)
+            self.assertEqual(found[1:], [2407, 2395], seed)
+
 
 if __name__ == "__main__":
     unittest.main()
