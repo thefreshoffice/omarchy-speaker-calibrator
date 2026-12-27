@@ -47,7 +47,8 @@ class HeadphonePortTests(unittest.TestCase):
     def test_verification_rechecks_the_physical_sink_before_the_full_sweep(self):
         sink = {"name": SPEAKERS, "active_port": "analog-output-headphones"}
         with mock.patch.object(speaker_calibrate, "find_measurement_level",
-                               return_value={"selected_level_dbfs": -24}), \
+                               return_value={"selected_level_dbfs": -24, "status": "converged",
+                                             "attempts": [{"peak_dbfs": -6.0}]}), \
              mock.patch.object(speaker_calibrate, "parse_mic_calibration", create=True), \
              mock.patch.object(speaker_calibrate, "SweepSpec", create=True), \
              mock.patch.object(speaker_calibrate, "build_measurement_signal", return_value=([], []), create=True), \

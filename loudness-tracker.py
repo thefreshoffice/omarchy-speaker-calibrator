@@ -16,7 +16,8 @@ resubscribing after every change: restarting it each time leaves a window in
 which a volume move is missed, and a missed move leaves the wrong contour
 applied until the next one.
 
-It writes the compensator's controls and one gain downstream of it, the
+It also fades the optional bass shelf toward unity at high volume, even when
+loudness compensation is off. It writes the compensator's controls and one gain downstream of it, the
 limiter's input gain, which pays back the attenuation the contour comes with.
 That gain is never invented here: it is the calibrated value from the profile
 multiplied by the make-up, so the worst a failure can do is leave the wrong
@@ -27,6 +28,7 @@ much bass, and leaving its make-up behind would be heard as too loud.
 """
 
 import importlib.util
+import os
 import select
 import signal
 import subprocess
@@ -67,6 +69,8 @@ class Tracker:
         self.applied_db = None
         self.profile_stamp = None
         self.enabled = False
+        self.compensation = True
+        self.fit = {}
         self.input_gain = 1.0
         self.sink = None
         self.running = True
@@ -114,10 +118,17 @@ class Tracker:
         node = self.find_node()
         if node is None:
             return False
-        target = self.helper.loudness_controls(volume_db, enabled, self.input_gain)
+
+        def controls_at(level):
+            controls = self.helper.loudness_controls(level, enabled and self.compensation, self.input_gain)
+            if self.fit:
+                controls.update(self.helper.dynamic_bass_controls(self.fit, level))
+            return controls
+
+        target = controls_at(volume_db)
         if enabled and self.applied_db is not None:
             # Known start, so the change can be walked rather than jumped.
-            start = self.helper.loudness_controls(self.applied_db, True, self.input_gain)
+            start = controls_at(self.applied_db)
             writes = self.helper.loudness_ramp(start, target)
         else:
             # The first write after a start also carries the limiter's timing:
@@ -147,7 +158,12 @@ class Tracker:
             return False
         if stamp != self.profile_stamp:
             profile = self.helper.load_profile(self.helper.PROFILE) or {}
-            self.enabled = profile.get("loudness_compensation") == "on"
+            self.compensation = profile.get("loudness_compensation") == "on"
+            self.fit = profile.get("fit") or {}
+            self.enabled = self.helper.needs_volume_tracker(profile)
+            # Activation already loaded this profile. Never ramp from a stale one.
+            self.applied_db = None
+            self.node = None
             # The make-up rides on the limiter's gain, so the calibrated value
             # it builds on has to come from the same profile.
             self.input_gain = float(
@@ -159,7 +175,18 @@ class Tracker:
         return self.enabled
 
     def follow_volume(self):
-        """Apply the current volume if it has moved enough to matter."""
+        """Defer changes while a sweep, verification or switch owns the graph."""
+        if self.helper.compare_state()["bypass"]:
+            # The transparent graph owns the limiter gain until reactivation.
+            self.applied_db = None
+            return True
+        try:
+            with self.helper.state_lock():
+                return self._follow_volume()
+        except SystemExit:
+            return False
+
+    def _follow_volume(self):
         if not self.wanted():
             return self.apply(0.0, enabled=False) if self.applied_db is not None else True
         volume = self.helper.sink_volume_db(self.sink or self.helper.VIRTUAL_SINK)
@@ -186,7 +213,8 @@ class Tracker:
         try:
             # Unbuffered, so that select() below sees exactly what is unread.
             events = subprocess.Popen(
-                ["pactl", "subscribe"], stdout=subprocess.PIPE, bufsize=0
+                ["pactl", "subscribe"], stdout=subprocess.PIPE, bufsize=0,
+                env={**os.environ, "LC_ALL": "C"}
             )
         except OSError:
             return False
@@ -220,6 +248,8 @@ class Tracker:
                 events.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 events.kill()
+                events.wait()
+            events.stdout.close()
 
 
 def main():
@@ -234,8 +264,10 @@ def main():
         # Only when something was actually applied, though: the reset writes
         # the calibrated gain back, and that value is only known once the
         # profile has been read.
-        if tracker.applied_db is not None:
-            tracker.apply(0.0, enabled=False)
+        if tracker.applied_db is not None and not helper.compare_state()["bypass"]:
+            # A switch may already have replaced our graph and its input gain.
+            if tracker.wanted() and tracker.applied_db is not None:
+                tracker.apply(0.0, enabled=False)
         if tracker.session is not None:
             tracker.session.close()
 

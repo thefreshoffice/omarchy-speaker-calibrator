@@ -18,6 +18,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -44,15 +45,15 @@ from calibration_io import (  # noqa: E402
 # and flipping any switch need none of it, and those are the calls the panel
 # makes constantly, so the import waits until something actually measures.
 DSP_NAMES = (
-    "LEVEL_SEARCH_ABORT_STATUSES", "SweepSpec", "analyse_capture",
+    "LEVEL_SEARCH_ABORT_STATUSES", "LevelSearchPolicy", "SweepSpec", "analyse_capture",
     "analyse_level_probe", "build_measurement_signal",
-    "combine_microphone_measurements", "level_after_clipping", "level_linearity",
+    "combine_microphone_measurements", "combine_position_measurements", "level_after_clipping", "level_linearity",
     "level_search_advice", "linearity_probe_level", "parse_mic_calibration",
     "read_pcm16_wave_channels",
     "search_measurement_level", "write_pcm16_wave",
 )
 OPTIMIZER_NAMES = (
-    "apply_refinement", "optimize_peq", "refinement_residual", "verification_report",
+    "compare_checks", "apply_refinement", "forecast_refinement", "optimize_peq", "refinement_residual", "verification_report",
 )
 
 
@@ -67,6 +68,9 @@ LIMITER_PACKAGE = "lsp-plugins-lv2"
 LIMITER_PROBE = Path("/usr/lib/lv2/lsp-plugins.lv2/limiter_stereo.ttl")
 
 
+RTKIT_PROBE = Path("/usr/lib/rtkit-daemon")
+
+
 def measurement_support():
     """Whether this machine can measure yet, and what it needs if not."""
     missing = []
@@ -77,19 +81,21 @@ def measurement_support():
             missing.append(package)
     if not LIMITER_PROBE.exists():
         missing.append(LIMITER_PACKAGE)
+    # Optional on hosts with another provider of realtime scheduling.
+    recommended = [] if RTKIT_PROBE.exists() else ["rtkit"]
     return {
+        "recommended": recommended,
         "available": not missing,
         "missing": missing,
         "packages": list(MEASUREMENT_PACKAGES) + [LIMITER_PACKAGE],
-        "command": "omarchy pkg add " + " ".join(missing or
-                                                 list(MEASUREMENT_PACKAGES)),
+        "command": "omarchy pkg add " + " ".join(missing + recommended),
     }
 
 
 def install_measurement_support():
     """Install what measuring needs, in a terminal the user can watch."""
     support = measurement_support()
-    if support["available"]:
+    if support["available"] and not support.get("recommended"):
         return {**support, "started": False,
                 "message": "Measurement support is already installed."}
     started = run(
@@ -104,9 +110,7 @@ def install_measurement_support():
         )
     return {
         **support, "started": True,
-        "message": ("Installing " + " and ".join(support["missing"])
-                    + " from Omarchy's own packages in a terminal window. "
-                    "When it finishes, you can calibrate or play a saved calibration."),
+        "message": "Finish setup in the terminal. The panel will check for the packages automatically.",
     }
 
 
@@ -422,6 +426,22 @@ def forget_loudness_tracker():
     run(["systemctl", "--user", "disable", "--now", LOUDNESS_SERVICE], check=False)
 
 
+def dynamic_bass_controls(fit, volume_db):
+    """Only attenuate the optional shelf. Older fits keep their static sound."""
+    shelf = fit.get("bass_shelf") or {}
+    if not fit.get("bass_protection") or float(shelf.get("gain_db", 0)) <= 0:
+        return {}
+    start = fit["bass_protection"].get("taper_start_db", -9.0)
+    fraction = min(1.0, max(0.0, float(volume_db) / start))
+    gain = round(float(shelf["gain_db"]) * fraction, 3)
+    return {"bs_l:Gain": gain, "bs_r:Gain": gain}
+
+
+def needs_volume_tracker(profile):
+    return (profile.get("loudness_compensation") == "on"
+            or bool(dynamic_bass_controls(profile.get("fit") or {}, 0)))
+
+
 def loudness_toggle():
     """Switch volume-following loudness compensation on or off."""
     profile = load_profile(PROFILE)
@@ -451,13 +471,13 @@ def loudness_toggle():
         method = activate_profile(profile)
     write_atomic(PROFILE, json.dumps(profile, indent=2) + "\n")
 
-    if wanted == "on":
+    if needs_volume_tracker(profile):
         start_loudness_tracker()
     else:
         stop_loudness_tracker()
     return {
         "loudness_compensation": wanted,
-        "tracker": "starting" if wanted == "on" else "stopping",
+        "tracker": "starting" if needs_volume_tracker(profile) else "stopping",
         "method": method,
         "message": ("Loudness compensation on, following the volume"
                     if wanted == "on" else "Loudness compensation off"),
@@ -471,20 +491,17 @@ def parse_sink_volume_db(text):
     number and its unit as separate words, and one group per channel.  The
     loudest is the one to follow: it is what sets how loud the speakers are.
     """
-    levels = [
-        float(value)
-        for value, unit in zip(text.split(), text.split()[1:])
-        if unit.rstrip(",") == "dB" and _is_number(value)
-    ]
+    # pactl follows LC_NUMERIC, including decimal commas such as -9,08 dB.
+    words = text.split()
+    levels = []
+    for value, unit in zip(words, words[1:]):
+        if unit.rstrip(",") != "dB":
+            continue
+        try:
+            levels.append(float(value.replace(",", ".")))
+        except ValueError:
+            continue
     return max(levels) if levels else 0.0
-
-
-def _is_number(value):
-    try:
-        float(value)
-        return True
-    except ValueError:
-        return False
 
 
 def sink_volume_db(name):
@@ -1023,6 +1040,11 @@ def loudness_level_db(sink_volume_db):
     return float(np_free_clip(volume - extra, LOUDNESS_FLOOR_DB, 0.0))
 
 
+def loudness_makeup_linear(level_db):
+    """The gain to add during playback and remove during verification."""
+    return 10.0 ** (-level_db * LOUDNESS_MAKEUP_SHARE / 20.0)
+
+
 def loudness_controls(sink_volume_db, enabled, input_gain_linear=1.0):
     """Compensator settings for the level the speakers are playing at.
 
@@ -1034,7 +1056,7 @@ def loudness_controls(sink_volume_db, enabled, input_gain_linear=1.0):
     limiter instead, which the signal reaches after the compensator.
     """
     level = loudness_level_db(sink_volume_db) if enabled else 0.0
-    makeup = 10.0 ** (-level * LOUDNESS_MAKEUP_SHARE / 20.0)
+    makeup = loudness_makeup_linear(level)
     return {
         "loudcomp:enabled": 1.0 if enabled else 0.0,
         "loudcomp:volume": level,
@@ -1057,13 +1079,13 @@ LOUDNESS_RAMP_MAX_WRITES = 16
 def loudness_ramp(start, target):
     """The writes that take the compensator from one level to the next.
 
-    Both moving controls advance together, in equal decibel steps of at most
+    The moving controls advance together, in equal decibel steps of at most
     ``LOUDNESS_RAMP_STEP_DB``, so the make-up and the contour never get ahead
     of each other; the final write is the whole target, so nothing is left to
     rounding. A change too large for the write limit takes bigger steps
     rather than longer: it is a slider being dragged, and must not lag.
     """
-    moving = ("loudcomp:volume", "limiter:g_in")
+    moving = ("loudcomp:volume", "limiter:g_in", "bs_l:Gain", "bs_r:Gain")
 
     def as_db(name, controls):
         value = float(controls[name])
@@ -1190,6 +1212,7 @@ def graph_controls(fit_payload, *, deep_bass=False,
         gain_db = float((fit_payload.get("channel_trim") or {}).get(f"{'left' if side == 'l' else 'right'}_db", 0.0))
         controls[f"bal_{side}:Mult"] = round(10.0 ** (gain_db / 20.0), 6)
         controls[f"bal_{side}:Add"] = 0.0
+    controls.update(dynamic_bass_controls(fit_payload, sink_volume_db))
     controls.update(harmonic_controls(corner, deep_bass))
     controls.update(limiter_timing_controls())
     # Last, because the compensation's make-up rides on the limiter's input
@@ -1418,10 +1441,11 @@ def profile_summary_of(profile):
     # The microphone comes right after the date: with one profile per kind of
     # microphone, that is the word that tells the two apart.
     kind = microphone_kind(profile)
+    positions = "3 positions · " if (profile.get("measurement") or {}).get("positions") else ""
     return {
         "created_at": profile.get("created_at"),
         "microphone_kind": kind,
-        "label": f"{created} · {MICROPHONE_KIND_LABELS[kind]} · "
+        "label": f"{created} · {MICROPHONE_KIND_LABELS[kind]} · {positions}"
                  f"{fit.get('filter_count', 0)} filters · "
                  f"{VOICING_LABELS.get(profile.get('voicing'), 'neutral')} · "
                  f"{BASS_LABELS.get(profile.get('bass'), 'normal bass')} · "
@@ -1510,10 +1534,13 @@ class ControlSession:
     def _answer(self, quiet=QUIET_SECONDS):
         """What pw-cli says back, read until it goes quiet."""
         said = b""
+        deadline = time.monotonic() + 0.5
         while select_module.select([self.process.stdout], [], [], quiet)[0]:
+            if len(said) >= 65536 or time.monotonic() >= deadline:
+                return "Error: pw-cli response limit exceeded"
             chunk = os.read(self.process.stdout.fileno(), 65536)
             if not chunk:
-                break
+                return "Error: pw-cli disconnected"
             said += chunk
         return said.decode(errors="replace")
 
@@ -1528,7 +1555,9 @@ class ControlSession:
         # The greeting and the prompt arrive before the remote is connected,
         # and a command sent with them is refused as an unknown global.
         # Reading until it goes quiet is what connected looks like.
-        self._answer(quiet=0.05)
+        if self._answer(quiet=0.05).startswith("Error: pw-cli"):
+            self.close()
+            return False
         return True
 
     def write(self, node_id, controls):
@@ -1559,6 +1588,8 @@ class ControlSession:
             process.kill()
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             process.wait(timeout=2)
+        process.stdin.close()
+        process.stdout.close()
 
 
 def apply_controls_live(controls):
@@ -1655,10 +1686,9 @@ def added_sound_silenced():
     so the filters under test are untouched.
     """
     node_id = tuning_node_id() if service_active() else None
-    if node_id is None:
-        yield False
-        return
-    live = live_controls(node_id)
+    live = live_controls(node_id) if node_id is not None else {}
+    if not live:
+        raise ValueError("Cannot read the tuning controls. Switch the calibration on and retry the check.")
     running, quiet = {}, {}
 
     harmonics = {name: value for name, value in live.items()
@@ -1674,7 +1704,7 @@ def added_sound_silenced():
         # The make-up that pays back the contour's attenuation lives on the
         # limiter, so silencing the contour has to take that back off too, or
         # the speaker would be measured louder than it plays.
-        makeup = 10.0 ** (-float(compensation.get("loudcomp:volume", 0.0)) / 20.0)
+        makeup = loudness_makeup_linear(float(compensation.get("loudcomp:volume", 0.0)))
         gain = float(live.get("limiter:g_in", 1.0))
         running.update(compensation)
         running["limiter:g_in"] = gain
@@ -1682,13 +1712,19 @@ def added_sound_silenced():
                       "loudcomp:volume": 0.0, "loudcomp:input": 1.0,
                       "limiter:g_in": round(gain / makeup, 6)})
 
-    if not quiet or not apply_controls_live(quiet):
+    if not quiet:
         yield False
         return
     try:
+        if not apply_controls_live(quiet):
+            raise ValueError("Cannot temporarily disable playback effects. No check was recorded.")
         yield True
     finally:
-        apply_controls_live(running)
+        if tuning_node_id() != node_id or not apply_controls_live(running):
+            original = load_profile(PROFILE)
+            if original and graph_kind() == "calibrator":
+                activate_profile(original)
+            raise ValueError("The tuning controls changed during the check. Check the output and retry.")
 
 
 @contextlib.contextmanager
@@ -1827,9 +1863,21 @@ def require_limiter():
 def install_profile(profile):
     require_limiter()
     secure_directory(DATA, repair_contents=True)
+    previous = load_profile(PROFILE)
+    baseline = load_verification() if previous and comparable_profiles(previous, profile) else None
     # Into the library first: what played until now is written back to its
     # own entry, and this one is added as the one that plays.
     library_add(profile)
+    pending = DATA / "pending-comparison.json"
+    if (baseline and not baseline["stale"] and baseline["verdict"] == "pass"
+            and baseline.get("speaker_volume_db") is not None
+            and profile_identity(previous) != profile_identity(profile)):
+        write_atomic(pending, json.dumps({
+            "installed": profile["library_played_at"], "candidate": profile_identity(profile),
+            "previous": profile_identity(previous), "check": baseline,
+        }))
+    else:
+        pending.unlink(missing_ok=True)
     write_compare_state({"bypass": False})
     for path in (HOST, FRAGMENT, UNIT):
         backup(path)
@@ -2134,7 +2182,7 @@ def library_play(identifier):
     entry["summary"] = _entry_summary(profile)
     _write_index([entry] + [item for item in entries if item is not entry])
     method = activate_profile(profile)
-    if profile.get("loudness_compensation") == "on":
+    if needs_volume_tracker(profile):
         start_loudness_tracker()
     else:
         stop_loudness_tracker()
@@ -2355,7 +2403,9 @@ def playing_applications():
 # are the only handle there is.  These words in a capture switch's name mark
 # processing that changes with the signal, which a sweep cannot measure through.
 MIC_PROCESSING_PATTERN = re.compile(
-    r"drc|agc|auto[ _-]?gain|dynamic range|noise|\bns\b|aec|echo", re.IGNORECASE
+    r"\b(?:drc|agc|ns|aec)\b|auto(?:matic)?[ _-]?gain|dynamic range|"
+    r"noise[ _-]?(?:suppress|reduc|cancel|gate)|echo[ _-]?(?:cancel|suppress)|"
+    r"(?:mic|capture|input).*compress", re.IGNORECASE
 )
 MIC_PROCESSING_NOT_CAPTURE = re.compile(r"playback|speaker|headphone|hdmi", re.IGNORECASE)
 MIC_PROCESSING_STATE = DATA / "microphone-processing-restore.json"
@@ -2430,7 +2480,7 @@ def set_mixer_switch(card, name, values):
 def process_is_alive(pid):
     try:
         os.kill(int(pid), 0)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, OverflowError):
         return False
     return True
 
@@ -2443,15 +2493,35 @@ def restore_microphone_processing(*, own=False):
     is still alive belongs to that run.
     """
     try:
-        state = json.loads(MIC_PROCESSING_STATE.read_text())
+        state = json.loads(read_text_bounded(MIC_PROCESSING_STATE) or "{}")
     except (OSError, ValueError):
         return []
-    if not own and process_is_alive(state.get("pid")):
+    if not isinstance(state, dict) or not state or (not own and process_is_alive(state.get("pid"))):
         return []
+    switches = state.get("switches")
+    if not isinstance(switches, list) or not switches:
+        return []
+    mic = state.get("microphone")
+    card = source_alsa_card(mic) if mic else None
     restored = []
-    for item in state.get("switches") or []:
-        if set_mixer_switch(item.get("card"), item.get("name"), item.get("values", "on")):
+    for item in switches:
+        if not isinstance(item, dict):
+            continue
+        name, values = item.get("name"), item.get("values")
+        if (not isinstance(name, str) or not MIC_PROCESSING_PATTERN.search(name)
+                or MIC_PROCESSING_NOT_CAPTURE.search(name) or not name.lower().endswith("switch")
+                or not isinstance(values, str) or not re.fullmatch(r"(?:on|off)(?:,(?:on|off))*", values)
+                or not str(item.get("card")).isdigit()):
+            continue
+        # Card numbers can be reassigned after unplugging a USB microphone.
+        if mic and card is None:
+            continue
+        if set_mixer_switch(card or item["card"], name, values):
             restored.append(item.get("name"))
+    if len(restored) < len(switches):
+        if own:
+            raise ValueError("Some input processing switches could not be restored. Reconnect the mic and reopen the panel.")
+        return restored
     try:
         MIC_PROCESSING_STATE.unlink()
     except OSError:
@@ -2466,14 +2536,21 @@ def microphone_processing_bypassed(mic_name):
     if not switches:
         yield []
         return
+    if MIC_PROCESSING_STATE.exists():
+        raise ValueError("A previous microphone still needs its settings restored. Reconnect it and reopen the panel.")
     MIC_PROCESSING_STATE.parent.mkdir(parents=True, exist_ok=True)
-    MIC_PROCESSING_STATE.write_text(json.dumps({"pid": os.getpid(), "switches": switches}))
+    write_atomic(MIC_PROCESSING_STATE, json.dumps({
+        "pid": os.getpid(), "microphone": mic_name, "switches": switches,
+    }))
     try:
         turned_off = [
             item for item in switches
             if set_mixer_switch(item["card"], item["name"],
                                 ",".join("off" for _ in item["values"].split(",")))
         ]
+        if len(turned_off) != len(switches):
+            raise ValueError("Microphone processing is still active. Disable automatic gain or noise suppression and retry.")
+        measurement_progress("Temporarily disabled microphone processing · checking levels…")
         # The firmware pipeline takes a moment to settle on the new setting.
         time.sleep(0.3)
         yield turned_off
@@ -2579,7 +2656,7 @@ def source_volume_values(mic_name):
 
 
 def restore_microphone_volume(*, own=False):
-    """Put a microphone's input level back after a measurement lowered it.
+    """Put a microphone's input level back after a measurement changed it.
 
     The record is written before the level is touched, so a run that was
     killed outright is repaired when this helper next starts.  A record whose
@@ -2615,19 +2692,47 @@ class MicrophoneGain:
         self.lowered_db = 0
         self.reasons = []
         self._recorded = False
+        self.raised_db = 0.0
+
+    def _remember(self, values):
+        if not values or not SINK_NAME_PATTERN.fullmatch(str(self.mic_name)):
+            return False
+        secure_directory(DATA)
+        write_atomic(MIC_GAIN_STATE, json.dumps(
+            {"pid": os.getpid(), "microphone": self.mic_name, "values": values}) + "\n")
+        self._recorded = True
+        return True
+
+    def raise_for_probe(self, peak):
+        """One bounded increase, preserving channel balance and stopping at 100%."""
+        if self._recorded or peak >= MIC_GAIN_GOOD_PEAK_DBFS:
+            return False
+        values = source_volume_values(self.mic_name)
+        if not values or max(values) >= 65536:
+            return False
+        # PulseAudio volume is cubic. Aim for -12 dBFS with room for resonances.
+        step = min(MIC_GAIN_STEP_DB, -12.0 - peak)
+        scale = min(65536 / max(values), 10 ** (step / 60))
+        raised = [round(value * scale) for value in values]
+        if raised == values or not self._remember(values):
+            return False
+        result = run(["pactl", "set-source-volume", self.mic_name, *map(str, raised)],
+                     check=False, capture=True)
+        if result.returncode:
+            return False
+        time.sleep(0.4)
+        actual = source_volume_values(self.mic_name)
+        if not actual or max(actual) > 65536:
+            raise ValueError("Could not confirm the microphone input level. Check the input and retry.")
+        self.raised_db = round(60 * math.log10(max(actual) / max(values)), 2)
+        return True
 
     def lower(self, reason):
         """Take the input level down one step; False when it cannot or should not."""
         if self.lowered_db >= MIC_GAIN_STEP_DB * MIC_GAIN_STEPS:
             return False
-        if not self._recorded:
-            values = source_volume_values(self.mic_name)
-            if values is None or not SINK_NAME_PATTERN.fullmatch(str(self.mic_name)):
-                return False
-            secure_directory(DATA)
-            write_atomic(MIC_GAIN_STATE, json.dumps(
-                {"pid": os.getpid(), "microphone": self.mic_name, "values": values}) + "\n")
-            self._recorded = True
+        if not self._recorded and not self._remember(source_volume_values(self.mic_name)):
+            return False
         lowered = run(["pactl", "set-source-volume", self.mic_name, f"-{MIC_GAIN_STEP_DB}dB"],
                       check=False, capture=True)
         if lowered.returncode != 0:
@@ -2741,6 +2846,11 @@ def refuse_playing_speakers(sink_names):
                 + (" Audio streams open right now: " + ", ".join(playing) + "." if playing else ""))
 
 
+def measurement_progress(message):
+    if "--progress" in sys.argv:
+        print("progress " + message, file=sys.stderr, flush=True)
+
+
 def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=None, gain=None):
     """Probe the speaker/microphone pair and choose the sweep level."""
     refuse_silenced_devices([sink_name, level_sink], mic_name)
@@ -2767,7 +2877,9 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
                     f"Microphone has {captures.shape[1]} channel(s), not channel {channel + 1}."
                 )
             captures = captures[:, [channel]]
-        return analyse_level_probe(captures, RATE)
+        probe = analyse_level_probe(captures, RATE)
+        measurement_progress(f"Setting microphone level · probe peak {probe['peak_dbfs']:.1f} dBFS")
+        return probe
 
     def run_search():
         found = search_measurement_level(
@@ -2783,14 +2895,24 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
         return found
 
     search = run_search()
+    # Only raise a clearly audible, unclipped signal. Never amplify silence,
+    # a noisy room, or a search whose ceiling was reduced after clipping.
+    if gain is not None and search["status"] == "limited-by-maximum-level":
+        attempts = search["attempts"]
+        last = attempts[-1]
+        if (last.get("prominence_db", 0) >= MIC_GAIN_MINIMUM_PROMINENCE_DB
+                and not any(item.get("clipped_samples") for item in attempts)
+                and gain.raise_for_probe(last["peak_dbfs"])):
+            measurement_progress("Rechecking the microphone after adjusting its input level…")
+            search = run_search()
     first = search
     while gain is not None:
         reason = hot_microphone_reason(search, default_level)
         if reason is None or not gain.lower(reason):
             break
         search = run_search()
-    if gain is not None and gain.lowered_db:
-        search["microphone_gain_db"] = -gain.lowered_db
+    if gain is not None and (gain.raised_db or gain.lowered_db):
+        search["microphone_gain_db"] = gain.raised_db - gain.lowered_db
         search["microphone_gain_reasons"] = list(gain.reasons)
         best = max((float(item.get("prominence_db", 0.0)) for item in search.get("attempts") or [{}]),
                    default=0.0)
@@ -2798,7 +2920,7 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
                 and best < MIC_GAIN_MINIMUM_PROMINENCE_DB):
             # Turning the microphone down quietens any room on paper.  If the
             # probe still barely stands out, it was the room after all.
-            search = dict(first, microphone_gain_db=-gain.lowered_db)
+            search = dict(first, microphone_gain_db=gain.raised_db - gain.lowered_db)
     if search["status"] in LEVEL_SEARCH_ABORT_STATUSES:
         warnings, guidance = level_search_advice(search)
         playing = playing_applications()
@@ -2814,6 +2936,8 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
     search["linearity"] = level_linearity(
         search["attempts"] + ([search["linearity_probe"]] if extra_level is not None else [])
     )
+    if gain is not None and nonlinear_probe(search):
+        confirm_weak_probe(search, run_probe)
     search["microphone_processing"] = (
         microphone_processing_switches(mic_name)
         if (search["linearity"] or {}).get("verdict") in ("compressed", "expanded") else []
@@ -2874,12 +2998,53 @@ def measure_through_sweeps(
             sink_name, mic_name, channel, channels, mic_cal_file, level_sink, sweeps, recording, gain)
 
 
+def nonlinear_probe(search):
+    return (search.get("linearity") or {}).get("verdict") in ("compressed", "expanded")
+
+
+def confirm_weak_probe(search, run_probe):
+    """Distinguish a noisy first probe from compression at the chosen level."""
+    loud = search["selected_level_dbfs"]
+    if not any(item["level_dbfs"] == loud and not item["clipped_samples"]
+               for item in search["attempts"]):
+        return
+    quiet = loud - 6.0
+    if quiet < search["level_bounds_dbfs"][0]:
+        return
+    measurement_progress("Checking whether the microphone follows the sweep level…")
+    pair = []
+    for level in (quiet, loud):
+        probe = run_probe(level)
+        if probe["clipped_samples"] or probe["background_rms_dbfs"] > LevelSearchPolicy().maximum_background_dbfs:
+            return
+        pair.append(dict(probe, level_dbfs=level))
+    search["confirmation_probes"] = pair
+    result = level_linearity(pair)
+    if result:
+        search["initial_linearity"] = search["linearity"]
+        search["linearity"] = result
+
+
+def check_probe_quality(search):
+    """Reject processing even when the peak happens to be in the desired range."""
+    peak = (search.get("confirmation_probes") or search["attempts"])[-1]["peak_dbfs"]
+    if nonlinear_probe(search):
+        verdict = search["linearity"]["verdict"]
+        raise ValueError(
+            f"Microphone peak {peak:.1f} dBFS. The signal was {verdict}. "
+            "No full sweeps played. Check automatic gain and noise suppression, or lower speaker volume and retry.")
+    change = search.get("microphone_gain_db", 0)
+    verdict = (search.get("linearity") or {}).get("verdict", "unknown")
+    measurement_progress(f"Mic peak {peak:.1f} dBFS · gain {change:+.1f} dB · response {verdict} · playing sweeps…")
+
+
 def _measure_at_found_level(
     sink_name, mic_name, channel, channels, mic_cal_file, level_sink, sweeps, recording, gain
 ):
     level_search = find_measurement_level(
         sink_name, mic_name, channel, channels, level_sink=level_sink, gain=gain
     )
+    check_probe_quality(level_search)
     sweeps = sweeps or DATA / "calibration-sweeps.wav"
     recording = recording or DATA / "measurement.wav"
     calibration = parse_mic_calibration(mic_cal_file)
@@ -2925,7 +3090,10 @@ def attach_level_search(measurement, level_search):
         return
     measurement["level_search"] = level_search
     warnings, guidance = level_search_advice(level_search)
-    lowered = -int(level_search.get("microphone_gain_db") or 0)
+    lowered = -(level_search.get("microphone_gain_db") or 0)
+    if lowered < 0:
+        guidance = list(guidance) + [
+            f"Microphone input raised by {-lowered:g} dB for this measurement, then restored."]
     if lowered > 0:
         attempts = level_search.get("attempts") or [{}]
         # The input level comes down in whole steps, so the loudest sweep can
@@ -2953,7 +3121,7 @@ MICROPHONE_KIND_LABELS = {"internal": "internal mic", "external": "external mic"
 
 def profile_from_measurement(
     sink, mic, channel, voicing, measurement, loudness="protected", bass="normal",
-    channel_trim="off",
+    channel_trim="off", *, persist=True,
 ):
     load_dsp()
     quality = measurement["quality"]
@@ -3000,15 +3168,20 @@ def profile_from_measurement(
             "makeup_gain_db": fit_payload["makeup_db"] if fit_payload else 0,
             "boost_policy": "Cuts are preferred; any boost must be broad, reliable, and improve a held-out repeat.",
             "loudness_policy": "Make-up gain pays back part of the loudness the cuts removed, never more than 6 dB; the -1 dBFS limiter absorbs the peaks.",
-            "bass_policy": "Full bass is a +3 dB low shelf at the measured knee, paid for by input trim like any boost.",
+            "bass_policy": "Fuller bass adds up to 3 dB with reserved headroom. It tapers above -9 dB playback volume.",
         },
         "measurement": measurement,
         "quality": quality,
         "fit": fit_payload,
     }
+    if persist:
+        save_proposal(profile)
+    return profile
+
+
+def save_proposal(profile):
     write_atomic(PROPOSAL, json.dumps(profile, indent=2) + "\n")
     archive_measurement(profile)
-    return profile
 
 
 def microphone_kind(profile):
@@ -3214,7 +3387,7 @@ def reanalyze_saved_capture(
     """Re-run current analysis and optimization on the last capture, without sound."""
     load_dsp()
     recording = DATA / "measurement.wav"
-    if not PROPOSAL.exists() or not recording.exists():
+    if not PROPOSAL.exists():
         raise SystemExit("No saved capture and proposal are available to reanalyze.")
     previous = json.loads(read_text_bounded(PROPOSAL) or '')
     sink = previous["speaker"]
@@ -3230,6 +3403,17 @@ def reanalyze_saved_capture(
             "The saved capture was recorded through the correction, so it cannot be "
             "refitted. Calibrate again."
         )
+    if previous_measurement.get("positions"):
+        # The single-position WAV may belong to a completely different device.
+        if channel != mic["channel"]:
+            raise SystemExit("Measure all three positions again to change microphone channel.")
+        return profile_from_measurement(
+            sink, mic, channel, voicing or previous["voicing"], previous_measurement,
+            loudness or previous["loudness"], bass or previous["bass"],
+            channel_trim or previous["channel_trim"],
+        )
+    if not recording.exists():
+        raise SystemExit("No saved capture and proposal are available to reanalyze.")
     saved_level = previous_measurement.get("sweep", {}).get("level_dbfs")
     measurement_spec = SweepSpec(
         level_dbfs=float(saved_level) if saved_level is not None
@@ -3299,9 +3483,69 @@ def channel_for_microphone(channel, mic):
     return 0
 
 
+POSITIONS = ("center", "left", "right")
+
+
+def load_position_state():
+    try:
+        state = json.loads(read_text_bounded(DATA / "positions.json") or "{}")
+    except (OSError, ValueError):
+        return None
+    return state if isinstance(state, dict) and isinstance(state.get("measurements"), list) else None
+
+
+def position_session(token):
+    state = load_position_state()
+    if not token or not state or state.get("token") != token:
+        raise SystemExit("This three-position session has ended. Start again at the center.")
+    return state
+
+
+def measure_position(sink, mic, channel, voicing, mic_cal_file, loudness, bass, channel_trim,
+                     position, token):
+    """Advance exactly one requested position. Only a complete series creates a proposal."""
+    if not is_physical_sink(sink["name"]) or is_internal_microphone(mic["name"]):
+        raise SystemExit("Three positions require a physical speaker and a movable external microphone.")
+    load_dsp()
+    path = DATA / "positions.json"
+    settings = [sink["name"], mic["name"], channel, voicing, mic_cal_file, loudness, bass,
+                channel_trim, sink_volume_db(sink["name"])]
+    if position == "center":
+        if token:
+            raise SystemExit("Start a new center measurement without a session token.")
+        state = {"token": secrets.token_hex(16), "settings": settings, "measurements": []}
+    else:
+        state = position_session(token)
+        if state["settings"] != settings or len(state["measurements"]) != POSITIONS.index(position):
+            raise SystemExit("Keep the same devices, volume and settings. Measure center, left, then right.")
+        if state["measurements"][0]["microphone_calibration"] != parse_mic_calibration(mic_cal_file):
+            raise SystemExit("The microphone calibration changed. Start again at the center.")
+
+    with tempfile.TemporaryDirectory(dir=DATA) as folder, correction_silenced() as silenced:
+        measurement = capture_measurement(sink["name"], mic["name"], channel, mic_cal_file,
+                                          recording=Path(folder) / "position.wav")
+    if sink_volume_db(sink["name"]) != settings[-1]:
+        raise SystemExit("Speaker volume changed during the sweep. Restore it and retry this position.")
+    if not measurement["quality"]["accepted"]:
+        raise SystemExit("Retry the " + position + " position. " + " ".join(measurement["quality"]["failures"]))
+    measurement["measured_through"] = {
+        "sink": sink["name"], "corrected": False,
+        "correction_silenced_during_measurement": bool(silenced),
+    }
+    captures = state["measurements"]
+    captures.append(measurement)
+    if len(captures) < len(POSITIONS):
+        write_atomic(path, json.dumps(state))
+        return {"session": state["token"], "next_position": POSITIONS[len(captures)]}
+    combined = combine_position_measurements(captures)
+    result = profile_from_measurement(sink, mic, channel, voicing, combined, loudness, bass, channel_trim)
+    path.unlink(missing_ok=True)
+    return result
+
+
 def calibrate_noninteractive(
     sink_name, mic_name, channel, voicing, mic_cal_file=None, loudness="protected",
-    bass="normal", channel_trim="off",
+    bass="normal", channel_trim="off", *, position=None, session=None,
 ):
     sink = next((item for item in physical_sinks() if item["name"] == sink_name), None)
     available = microphones()
@@ -3315,6 +3559,14 @@ def calibrate_noninteractive(
         raise SystemExit("All-channel mode is available only for built-in microphone arrays.")
     if channel != "all" and (channel < 0 or channel >= channels):
         raise SystemExit(f"Microphone channel must be between 1 and {channels}.")
+    if position:
+        try:
+            return measure_position(sink, mic, channel, voicing, mic_cal_file, loudness, bass,
+                                    channel_trim, position, session)
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
+    if session:
+        raise SystemExit("Specify the next microphone position.")
     # A selected microphone that hears nothing is not always a silent room:
     # on machines with several capture devices one of them is often a jack
     # with nothing plugged in.  Rather than failing the whole measurement on
@@ -3414,7 +3666,7 @@ def install_now(profile):
     profile["installed"] = True
     # The tracker follows the profile that is now playing: started when it
     # asks for compensation, stopped when it does not.
-    if profile.get("loudness_compensation") == "on":
+    if needs_volume_tracker(profile):
         start_loudness_tracker()
     else:
         stop_loudness_tracker()
@@ -3429,6 +3681,20 @@ def install_if_accepted(profile):
     return profile
 
 
+def verification_matches(report, profile):
+    """Relevel keeps the timestamp but changes the filter or its gain."""
+    if not profile or not profile.get("created_at") or report.get("stale"):
+        return False
+    if report.get("profile_created_at") != profile["created_at"]:
+        return False
+    if "profile_bass" not in report:
+        # Older checks recorded the two settings only in the summary.
+        label = report.get("profile_label")
+        return not label or label == profile_summary_of(profile)["label"]
+    return (report["profile_bass"] == profile.get("bass", "normal")
+            and report.get("profile_loudness") == profile.get("loudness", "protected"))
+
+
 def load_verification():
     """The stored verification, marked stale when the profile has moved on."""
     try:
@@ -3438,8 +3704,7 @@ def load_verification():
     if not isinstance(report, dict):
         return None
     profile = load_profile(PROFILE)
-    created = profile.get("created_at") if profile else None
-    report["stale"] = report.get("profile_created_at") != created
+    report["stale"] = not verification_matches(report, profile)
     # The panel puts this one in a section heading, which the shell draws.
     report["verdict"] = safe_verdict(report.get("verdict"))
     return report
@@ -3500,6 +3765,7 @@ def level_variants_for(profile):
             safe_boost_floor=fit.get("safe_boost_floor_hz", fit["highpass"]["frequency_hz"]),
             highpass_hz=fit["highpass"]["frequency_hz"], rate_hz=measurement["rate_hz"],
             bass=bass_option, loudness=loudness_option,
+            bass_cap_db=(fit.get("bass_protection") or {}).get("shelf_cap_db", 3.0),
         )[0]
         for bass_option in BASS_OPTIONS for loudness_option in LOUDNESS_OPTIONS
     }
@@ -3541,14 +3807,16 @@ def relevel(bass=None, loudness=None):
     loudness = loudness or profile.get("loudness", "protected")
     if bass not in BASS_LABELS or loudness not in LOUDNESS_LABELS:
         raise SystemExit("Unknown bass or loudness setting.")
+    was_tracking = needs_volume_tracker(profile)
     apply_level_variant(profile, bass, loudness)
     # Heard first; written down after.
     method = activate_profile(profile)
-    # A restart can bring back a tuning that was switched off, which also
-    # unregistered the tracker; a live switch leaves the running one alone.
-    if method != "live" and profile.get("loudness_compensation") == "on":
-        start_loudness_tracker()
     write_atomic(PROFILE, json.dumps(profile, indent=2) + "\n")
+    tracking = needs_volume_tracker(profile)
+    if tracking and (method != "live" or not was_tracking):
+        start_loudness_tracker()
+    elif was_tracking and not tracking:
+        stop_loudness_tracker()
     proposal = load_profile(PROPOSAL)
     if (proposal and not proposal.get("imported")
             and proposal.get("created_at") == profile.get("created_at")):
@@ -3564,12 +3832,33 @@ def relevel(bass=None, loudness=None):
     }
 
 
-def refine_from_check():
+def fit_at_shelf_fraction(profile, fraction):
+    """Predict the shelf that was audible during a check, keeping the stored fit intact."""
+    fit = profile["fit"]
+    shelf = fit.get("bass_shelf")
+    if fraction == 1 or not shelf or not fit.get("bass_protection"):
+        return fit
+    from calibration_optimizer import _lowshelf_response_db
+    measurement = profile["measurement"]
+    grid = np.asarray(measurement["frequency_hz"], dtype=float)
+
+    def response(gain):
+        return _lowshelf_response_db(grid, shelf["frequency_hz"], shelf["q"],
+                                     gain, measurement["rate_hz"])
+
+    difference = response(shelf["gain_db"] * fraction) - response(shelf["gain_db"])
+    return {**fit, **{key: np.asarray(fit[key]) + difference
+                      for key in ("predicted_response_db", "correction_response_db")}}
+
+
+def refine_from_check(*, persist=True):
     """Fold what the check measured back into the raw estimate and fit again."""
     load_dsp()
     profile = load_profile(PROFILE)
     if profile is None:
         raise SystemExit("No calibration is installed to improve.")
+    if (profile.get("measurement") or {}).get("positions"):
+        raise SystemExit("A center check cannot refine all three positions. Repeat the series to adjust it.")
     check = load_verification()
     if check is None:
         raise SystemExit("Check the calibration first; there is nothing to learn from yet.")
@@ -3577,7 +3866,7 @@ def refine_from_check():
         raise SystemExit(
             "The last check was of a different profile. Check this one first."
         )
-    if not check.get("measurement_quality", {}).get("accepted"):
+    if check.get("verdict") == "inconclusive" or not check.get("measurement_quality", {}).get("accepted"):
         raise SystemExit(
             "The last check did not measure cleanly, so it cannot be used to improve "
             "anything. Run it again in a quiet room."
@@ -3585,28 +3874,144 @@ def refine_from_check():
     measurement = profile["measurement"]
     frequencies = np.asarray(measurement["frequency_hz"], dtype=float)
     residual = refinement_residual(check, frequencies)
-    refined = apply_refinement(measurement, residual)
-
     previous = measurement.get("refinement") or {}
-    total = np.asarray(
-        previous.get("residual_db") or np.zeros(frequencies.size), dtype=float
-    ) + residual
-    refined["refinement"] = {
-        "iterations": int(previous.get("iterations", 0)) + 1,
-        "residual_db": np.round(total, 3).tolist(),
-        "last_step_db": np.round(residual, 3).tolist(),
-        "largest_step_db": round(float(np.max(np.abs(residual))), 2),
-        "from_check_at": check.get("checked_at"),
-    }
+    accumulated = np.asarray(previous.get("residual_db") or np.zeros(frequencies.size), dtype=float)
     mic = profile["microphone"]
-    return profile_from_measurement(
-        profile["speaker"], mic, mic.get("channel", 0), profile.get("voicing", "neutral"),
-        refined, profile.get("loudness", "protected"), profile.get("bass", "normal"),
-        profile.get("channel_trim", "off"),
+    best = None
+    best_error = math.inf
+    # Compare both fits to the same acoustic check before changing any files.
+    for fraction in (0.5, 1.0):
+        step = fraction * residual
+        refined = apply_refinement(measurement, step)
+        trial = profile_from_measurement(
+            profile["speaker"], mic, mic.get("channel", 0), profile.get("voicing", "neutral"),
+            refined, profile.get("loudness", "protected"), profile.get("bass", "normal"),
+            profile.get("channel_trim", "off"), persist=False,
+        )
+        if not trial["fit"] or not trial["fit"]["optimizer_success"]:
+            continue
+        shelf_fraction = check.get("shelf_fraction", 1.0)
+        forecast = forecast_refinement(check, frequencies, fit_at_shelf_fraction(profile, shelf_fraction),
+                                       fit_at_shelf_fraction(trial, shelf_fraction))
+        if not forecast or forecast["projected_db"] >= best_error:
+            continue
+        best_error = forecast["projected_db"]
+        refined["refinement"] = {
+            "iterations": int(previous.get("iterations", 0)) + 1,
+            "residual_db": np.round(accumulated + step, 3).tolist(),
+            "last_step_db": np.round(step, 3).tolist(),
+            "largest_step_db": round(float(np.max(np.abs(step))), 2),
+            "from_check_at": check.get("checked_at"),
+            "step_fraction": fraction,
+            "forecast": forecast,
+        }
+        best = trial
+    if best is None:
+        return {"unchanged": True, "installed": False,
+                "message": "Kept your calibration. Neither adjustment predicted a reliable improvement."}
+    if persist:
+        save_proposal(best)
+    return best
+
+
+def comparable_profiles(previous, candidate):
+    """Only compare locally measured profiles of the same path and listening setup."""
+    if not previous or not candidate or previous.get("imported") or candidate.get("imported"):
+        return False
+    old_mic, new_mic = previous.get("microphone") or {}, candidate.get("microphone") or {}
+    return bool(
+        previous["speaker"]["name"] == candidate["speaker"]["name"]
+        and old_mic.get("name") and all(old_mic.get(k) == new_mic.get(k)
+                                       for k in ("name", "channel", "calibration_file"))
+        and all(previous.get(k) == candidate.get(k)
+                for k in ("voicing", "bass", "loudness", "channel_trim"))
+        and bool(previous.get("measurement", {}).get("positions"))
+            == bool(candidate.get("measurement", {}).get("positions"))
     )
 
 
+def finish_check(profile, report):
+    """Only the first reliable check of a new install may restore its predecessor."""
+    pending = DATA / "pending-comparison.json"
+    try:
+        record = json.loads(read_text_bounded(pending) or "{}")
+    except (OSError, ValueError):
+        record = {}
+    if (isinstance(record, dict) and record.get("candidate") == profile_identity(profile)
+            and record.get("installed") == profile.get("library_played_at")
+            and isinstance(record.get("check"), dict)
+            and isinstance(record.get("previous"), str) and LIBRARY_ID.fullmatch(record["previous"])):
+        old = load_profile(_entry_file(record["previous"]))
+        baseline = record["check"]
+        if (comparable_profiles(old, profile) and verification_matches(baseline, old)
+                and any(e["id"] == record["previous"] for e in library_entries())):
+            comparison = compare_checks(baseline, report)
+            if comparison and comparison["worse"]:
+                library_play(record["previous"])
+                pending.unlink(missing_ok=True)
+                write_atomic(VERIFICATION, json.dumps(baseline, indent=2) + "\n")
+                return dict(baseline, restored=True, comparison=comparison,
+                            message="Restored the previous calibration. The new check showed a regression.")
+        if report["verdict"] != "inconclusive":
+            pending.unlink(missing_ok=True)
+    write_atomic(VERIFICATION, json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def verified_refinement():
+    """Audition a candidate in the live graph before changing any saved profile."""
+    candidate = refine_from_check(persist=False)
+    if candidate.get("unchanged"):
+        return candidate
+    original = load_profile(PROFILE)
+    previous = load_verification()
+    if (not comparable_profiles(original, candidate) or not previous or previous["stale"]
+            or compare_state()["bypass"] or graph_kind() != "calibrator" or not service_active()
+            or running_target() != candidate["speaker"]["name"]):
+        raise SystemExit("Switch on the checked calibration and use the same speaker and microphone.")
+    volume = sink_volume_db(listening_sink(original))
+    if previous.get("speaker_volume_db") is None or abs(previous["speaker_volume_db"] - volume) > 0.5:
+        raise SystemExit("Speaker volume changed since the last check. Check again at this volume.")
+    refuse_playing_speakers([original["speaker"]["name"]])
+    # The check measures linear filters only. Keep both sound effects off throughout.
+    controls = graph_controls(candidate["fit"], sink_volume_db=volume)
+    node = tuning_node_id()
+    live = live_controls(node) if node is not None else {}
+    if not controls.keys() <= live.keys():
+        raise SystemExit("Cannot read the active EQ. The current calibration was kept.")
+    saved = {k: live[k] for k in controls}
+    try:
+        if not apply_controls_live(controls):
+            raise SystemExit("Could not test the proposed filters.")
+        measurement_progress("Checking the proposed filters with the same microphone…")
+        trial = measure_check(candidate)
+    finally:
+        if tuning_node_id() != node or not apply_controls_live(saved):
+            activate_profile(original)
+    comparison = compare_checks(previous, trial)
+    if not comparison or not comparison["improved"]:
+        message = "Kept your calibration. The new check did not confirm an improvement."
+        if comparison:
+            message += (f" Target error {comparison['before_db']:.2f} → "
+                        f"{comparison['measured_db']:.2f} dB.")
+        return {"unchanged": True, "installed": False, "message": message,
+                "comparison": comparison}
+    candidate["measurement"]["refinement"]["verified"] = comparison
+    save_proposal(candidate)
+    install_now(candidate)
+    write_atomic(VERIFICATION, json.dumps(trial, indent=2) + "\n")
+    (DATA / "pending-comparison.json").unlink(missing_ok=True)
+    return candidate
+
+
 def verify_calibration():
+    profile = load_profile(PROFILE)
+    if profile is None:
+        raise SystemExit("No calibration is installed, so there is nothing to check.")
+    return finish_check(profile, measure_check(profile))
+
+
+def measure_check(profile):
     """Measure through the corrected output and compare it with the fit.
 
     Always with the microphone the calibration was made with, on the same
@@ -3615,11 +4020,11 @@ def verify_calibration():
     the speakers and the plan, so there is no way to ask for one.
     """
     load_dsp()
-    profile = load_profile(PROFILE)
-    if profile is None:
-        raise SystemExit("No calibration is installed, so there is nothing to check.")
+    volume = sink_volume_db(listening_sink(profile))
     if not service_active():
         raise SystemExit("The tuning is not running; switch the calibration on first.")
+    if graph_kind() != "calibrator" or running_target() != profile["speaker"]["name"]:
+        raise SystemExit("Switch back to this calibration on its original speakers before checking.")
     if compare_state()["bypass"]:
         raise SystemExit(
             "The calibration is switched off, so a check would measure the plain "
@@ -3638,13 +4043,24 @@ def verify_calibration():
     calibration_file = mic.get("calibration_file")
     # The one measurement that is deliberately made through the correction,
     # but never through the add-on that invents frequencies.
+    shelf_fraction = 1.0
+    if dynamic_bass_controls(profile["fit"], 0):
+        node = tuning_node_id()
+        live = live_controls(node) if node is not None else {}
+        gain = live.get("bs_l:Gain")
+        if gain is None or gain != live.get("bs_r:Gain"):
+            raise SystemExit("Cannot read the current bass setting. Try the check again.")
+        shelf_fraction = min(1.0, max(0.0, gain / profile["fit"]["bass_shelf"]["gain_db"]))
     with added_sound_silenced() as muted:
+        node_before = tuning_node_id()
         measurement = capture_measurement(
             VIRTUAL_SINK, mic["name"], channel, calibration_file,
             # The level default belongs to the real speakers behind the filter.
             level_sink=profile["speaker"]["name"],
             sweeps=VERIFICATION_SWEEPS, recording=VERIFICATION_RECORDING,
         )
+        if node_before is None or tuning_node_id() != node_before:
+            raise ValueError("The audio output changed during the check. Retry with the same speakers.")
     measurement["measured_through"] = {
         "sink": VIRTUAL_SINK, "corrected": True, "bass_enhancer_muted": bool(muted),
     }
@@ -3656,30 +4072,49 @@ def verify_calibration():
         ]), axis=0).tolist()
         if channels and all("snr_db" in item for item in channels) else None
     )
+    checked_fit = fit_at_shelf_fraction(profile, shelf_fraction)
+    positions = profile["measurement"].get("positions")
+    if positions:
+        # A center check needs the original center response as its baseline.
+        from calibration_dsp import perceptual_smooth
+        original = perceptual_smooth(np.asarray(profile["measurement"]["frequency_hz"]),
+                                     np.asarray(positions["center_level_dbfs"]))
+        checked_fit = dict(checked_fit, measured_smoothed_db=original,
+                           predicted_response_db=original + checked_fit["correction_response_db"])
     report = verification_report(
         measurement["frequency_hz"],
         measurement["level_dbfs"],
         snr,
-        profile["fit"],
+        checked_fit,
         profile["measurement"]["frequency_hz"],
     )
     report.update({
         "bass_enhancer_muted": measurement["measured_through"]["bass_enhancer_muted"],
         "checked_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "profile_created_at": profile.get("created_at"),
-        "profile_label": profile_summary(PROFILE)["label"] if PROFILE.exists() else None,
+        "shelf_fraction": shelf_fraction,
+        "profile_bass": profile.get("bass", "normal"),
+        "profile_loudness": profile.get("loudness", "protected"),
+        "speaker_volume_db": volume,
+        "profile_label": profile_summary_of(profile)["label"],
         "plugin_version": plugin_version(),
         "measurement_quality": quality,
         "level_search": measurement.get("level_search"),
         "stale": False,
     })
+    if positions:
+        report["position"] = "center"
     if not quality["accepted"]:
         report["verdict"] = "inconclusive"
         report["notes"] = [
             "The check itself did not measure cleanly, so it says nothing about the "
             "calibration."
         ] + list(quality["failures"])
-    write_atomic(VERIFICATION, json.dumps(report, indent=2) + "\n")
+    if abs(sink_volume_db(listening_sink(profile)) - volume) > 0.5:
+        report["verdict"] = "inconclusive"
+        report["notes"] = ["Speaker volume changed during the check. Keep it fixed and retry."]
+    if report["verdict"] != "inconclusive":
+        report["score"] = share.local_score(profile, report)
     return report
 
 
@@ -4014,9 +4449,7 @@ def public_profile():
         checked = json.loads(read_text_bounded(VERIFICATION, 1 << 20, missing_ok=True) or "null")
     except (OSError, ValueError, RecursionError):
         checked = None
-    created = (load_profile(PROFILE) or {}).get("created_at")
-    # A check counts only for the calibration it checked.
-    if isinstance(checked, dict) and checked.get("profile_created_at") == created and not checked.get("stale"):
+    if isinstance(checked, dict) and verification_matches(checked, load_profile(PROFILE)):
         verification = checked
     try:
         public = share.public_payload(payload, verification)
@@ -4484,6 +4917,13 @@ def valid_shared_payload(payload):
         if not isinstance(item, dict) or item.get("type", "peaking") not in SHARE_FILTER_TYPES:
             raise ValueError(f"filter {index} has an unknown type")
         _check_section(item, f"filter {index}")
+    protection = fit.get("bass_protection")
+    if protection is not None and (
+        not isinstance(protection, dict)
+        or not _within(protection.get("shelf_cap_db"), (0.0, 3.0))
+        or protection.get("taper_start_db") != -9.0
+    ):
+        raise ValueError("the bass protection settings are out of range")
     for key in ("bass_shelf", "low_shelf", "high_shelf"):
         if fit.get(key):
             _check_section(fit[key], key)
@@ -5236,7 +5676,7 @@ def reinstall_profile(profile):
     write_atomic(HOST, HOST_TEXT)
     write_unit(UNIT, UNIT_TEXT)
     method = activate_profile(profile)
-    if profile.get("loudness_compensation") == "on":
+    if needs_volume_tracker(profile):
         start_loudness_tracker()
     return method
 
@@ -5474,7 +5914,7 @@ def wizard():
     answer = input("Choose [f]lat (recommended) or [w]arm? [f]: ").strip().lower()
     voicing = "warm" if answer.startswith("w") else "neutral"
     print("\nBass:\n  Normal: the measured correction only."
-          "\n  Full: a +3 dB low shelf at the speaker's knee, paid for by input trim.")
+          "\n  Full: up to +3 dB at the speaker's knee, tapering to zero at maximum volume.")
     answer = input("Choose [n]ormal (recommended) or [f]ull? [n]: ").strip().lower()
     bass = "full" if answer.startswith("f") else "normal"
     print("\nLoudness:\n  Protected: cleanest; the cuts make the speaker a little quieter."
@@ -5552,6 +5992,8 @@ def status():
     check = payload.get("verification")
     if check:
         errors = check["target_error_db"]
+        if not check.get("stale") and check.get("score") is not None:
+            print(f"Calibration score: {check['score']}/100")
         print(f"Last check: {check['verdict'].upper()}"
               + (" (stale, the profile changed since)" if check.get("stale") else "")
               + f" · off plan by {check['model_error_db']['rms']:.1f} dB"
@@ -5616,7 +6058,7 @@ def main():
     for name in ("deep-bass-toggle",
                  "install-measurement-support", "loudness-toggle"):
         sub.add_parser(name)
-    sub.add_parser("verify-json")
+    sub.add_parser("verify-json").add_argument("--progress", action="store_true")
     lookup = sub.add_parser("registry-lookup-json", help="calibrations shared for this machine's model")
     lookup.add_argument("--refresh", action="store_true")
     lookup.add_argument("--quiet", action="store_true",
@@ -5657,8 +6099,9 @@ def main():
     imported.add_argument("--file", help="a shared file in the Downloads folder, by name")
     imported.add_argument("--path", help="a shared file anywhere, for use from a terminal")
     refine = sub.add_parser("refine-json")
+    refine.add_argument("--progress", action="store_true")
     refine.add_argument("--install", action="store_true",
-                        help="install and play the improved profile")
+                        help="play test sweeps and install only a measured improvement")
     linearity = sub.add_parser(
         "microphone-linearity-json",
         help="check whether the microphone path compresses, with a few quiet probes")
@@ -5667,7 +6110,12 @@ def main():
     linearity.add_argument("--channel", default="0")
     linearity.add_argument("--bypass", action="store_true",
                            help="probe again with the processing switches off, then restore them")
+    cancel = sub.add_parser("cancel-positions-json")
+    cancel.add_argument("--session", required=True)
     calibrate = sub.add_parser("calibrate-json")
+    calibrate.add_argument("--position", choices=POSITIONS)
+    calibrate.add_argument("--session")
+    calibrate.add_argument("--progress", action="store_true")
     calibrate.add_argument("--sink", required=True)
     calibrate.add_argument("--mic", required=True)
     calibrate.add_argument("--channel", default="0")
@@ -5742,12 +6190,16 @@ def dispatch(args, command):
     elif command == "microphone-linearity-json":
         print(json.dumps(
             microphone_linearity(args.sink, args.mic, args.channel, args.bypass), indent=2))
+    elif command == "cancel-positions-json":
+        position_session(args.session)
+        (DATA / "positions.json").unlink(missing_ok=True)
+        print("{}")
     elif command == "calibrate-json":
         profile = calibrate_noninteractive(
             args.sink, args.mic, args.channel, args.voicing, args.mic_cal_file,
-            args.loudness, args.bass, args.channel_trim,
+            args.loudness, args.bass, args.channel_trim, position=args.position, session=args.session,
         )
-        if args.install:
+        if args.install and "next_position" not in profile:
             profile = install_if_accepted(profile)
         print(json.dumps(profile))
     elif command == "reanalyze-saved-json":
@@ -5791,8 +6243,10 @@ def dispatch(args, command):
     elif command == "install-measurement-support":
         print(json.dumps(install_measurement_support()))
     elif command == "refine-json":
-        profile = refine_from_check()
-        print(json.dumps(install_if_accepted(profile) if args.install else profile))
+        try:
+            print(json.dumps(verified_refinement() if args.install else refine_from_check()))
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
     else:
         {"wizard": wizard, "status": status, "disable": disable}[command]()
 

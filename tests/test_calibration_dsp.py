@@ -24,6 +24,7 @@ from calibration_dsp import (  # noqa: E402
     analyse_level_probe,
     build_measurement_signal,
     combine_microphone_measurements,
+    combine_position_measurements, estimate_harmonic_residual_db, harmonic_bands, make_sweep,
     level_after_clipping,
     level_search_advice,
     parse_mic_calibration,
@@ -334,6 +335,48 @@ class CalibrationDspTests(unittest.TestCase):
             curve["response_db"] = (
                 np.asarray(curve["response_db"]) + shape
             ).tolist()
+
+    def test_harmonic_bands_require_signal_and_clean_repeats(self):
+        spec = SweepSpec(level_dbfs=0)
+        sweep = make_sweep(spec)
+        # sin² adds a second harmonic with half the coefficient.
+        nonlinear = sweep + 0.1 * sweep**2
+        bands = {}
+        estimate_harmonic_residual_db(nonlinear, spec, 1e-5, bands=bands)
+        self.assertAlmostEqual(bands["bass"], 20*np.log10(0.05), delta=0.1)
+        self.assertAlmostEqual(bands["mid"], bands["bass"], delta=0.1)
+        weak = {}
+        estimate_harmonic_residual_db(nonlinear * 1e-4, spec, 0.001, bands=weak)
+        self.assertEqual(weak, {})
+        clean = {"harmonic_bands_db": bands}
+        clipped = dict(clean, clipped_samples=2)
+        self.assertEqual(harmonic_bands([clean, clipped], repeats=True), {})
+        self.assertEqual(harmonic_bands([clean, clean, clipped], repeats=True), bands)
+
+    def test_three_positions_align_gain_and_discount_local_nulls(self):
+        center = self.clean_measurement()
+        left, right = copy.deepcopy(center), copy.deepcopy(center)
+        notch = np.abs(np.log2(np.asarray(center["frequency_hz"]) / 750)) < 0.15
+        self.add_response_shape(left, 6 - 15 * notch)
+        self.add_response_shape(right, -4)
+        right["channels"][1]["harmonic_bands_db"] = {"bass": -21.2}
+        left["validation_curves"].pop(0)
+        combined = combine_position_measurements([center, left, right])
+        np.testing.assert_allclose(combined["level_dbfs"], center["level_dbfs"], atol=0.002)
+        self.assertEqual(combined["positions"]["alignment_db"], [0, -6, 4])
+        self.assertEqual(combined["channels"][1]["harmonic_bands_db"]["bass"], -21.2)
+        self.assertGreater(min(np.asarray(combined["channels"][0]["uncertainty_db"])[notch]), 6)
+        self.assertEqual(len(combined["validation_curves"]), 4)
+        for curve in combined["validation_curves"]:
+            original = next(c for c in center["validation_curves"]
+                            if c["output_channel"] == curve["output_channel"]
+                            and c["repeat"] == curve["repeat"] + 1)
+            np.testing.assert_allclose(curve["response_db"], original["response_db"], atol=0.002)
+        with self.assertRaises(ValueError):
+            combine_position_measurements([center, left])
+        right["quality"]["accepted"] = False
+        with self.assertRaises(ValueError):
+            combine_position_measurements([center, left, right])
 
     def test_two_microphones_are_combined_after_independent_analysis(self):
         first = self.clean_measurement()

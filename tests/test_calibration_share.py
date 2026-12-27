@@ -220,6 +220,13 @@ class FindingTests(unittest.TestCase):
                         "omarchy_speaker_tuning", "audio_effect.j413-convolver.monitor", "x" * 300, 7, None):
             self.assertIsNone(speaker_of(dropped), dropped)
 
+    def test_local_score_matches_public_score_without_needing_hardware_or_network(self):
+        example = shared()
+        for verdict in ("pass", "warning", "fail"):
+            check = dict(VERIFIED, verdict=verdict)
+            expected = share.objective_score(share.public_payload(example, check))
+            self.assertEqual(share.local_score(example["profile"], check), expected)
+
     def test_a_clean_unchecked_measurement_scores_decently_and_a_check_adds_proof(self):
         def scored(internal, calibrated, verification, votes=0):
             profile = shared()

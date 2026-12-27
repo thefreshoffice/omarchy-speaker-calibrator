@@ -398,6 +398,24 @@ class ShareTests(ClientTestCase):
             public, _, _ = speaker_calibrate.public_profile()
             self.assertEqual((public["public"].get("verification") or {}).get("verdict"), expected)
 
+    def test_switching_bass_or_gain_invalidates_check_for_refinement_and_sharing(self):
+        self.install()
+        helper = speaker_calibrate
+        profile = helper.load_profile(helper.PROFILE)
+        profile.update(bass="full", loudness="balanced")
+        report = dict(VERIFIED, profile_created_at=profile["created_at"],
+                      profile_bass="full", profile_loudness="balanced")
+        helper.VERIFICATION.write_text(json.dumps(report))
+        helper.VERIFICATION.chmod(0o600)
+        for bass, gain, stale in (("normal", "balanced", True),
+                                  ("full", "protected", True), ("full", "balanced", False)):
+            with self.subTest(bass=bass, gain=gain):
+                profile.update(bass=bass, loudness=gain)
+                helper.PROFILE.write_text(json.dumps(profile))
+                self.assertEqual(helper.load_verification()["stale"], stale)
+                public, _, _ = helper.public_profile()
+                self.assertEqual(bool(public["public"].get("verification")), not stale)
+
     def test_one_press_the_profile_goes_to_the_github_tool_on_standard_input(self):
         self.install()
         created = (0, f"https://github.com/{share.REGISTRY_REPOSITORY}/issues/12\n", "")

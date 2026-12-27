@@ -33,6 +33,7 @@ from calibration_optimizer import (  # noqa: E402
     bypass_level_match_db,
     estimate_channel_trim,
     refinement_residual,
+    forecast_refinement, compare_checks,
     verification_report,
     MAKEUP_CAP_DB,
     estimate_highpass,
@@ -70,11 +71,13 @@ class CalibrationOptimizerTests(unittest.TestCase):
                     "output_channel": "left",
                     "response_db": response.tolist(),
                     "uncertainty_db": uncertainty_curve.tolist(),
+                    "harmonic_bands_db": {"bass": -50.0},
                 },
                 {
                     "output_channel": "right",
                     "response_db": right.tolist(),
                     "uncertainty_db": uncertainty_curve.tolist(),
+                    "harmonic_bands_db": {"bass": -50.0},
                 },
             ],
         }
@@ -144,6 +147,67 @@ class CalibrationOptimizerTests(unittest.TestCase):
         for item in result["filters"]:
             if item["frequency_hz"] <= highpass["frequency_hz"]:
                 self.assertLessEqual(item["gain_db"], 0.0, item)
+
+    def test_harmonic_limits_apply_to_all_variants_and_only_affected_boosts(self):
+        from calibration_optimizer import _boost_decision
+        f = self.frequencies
+        m = self.measurement(self.rolled_off(250))
+        m["channels"][1]["harmonic_bands_db"] = {"bass": -27.5}
+        result = optimize_peq(m, "neutral", internal_mic=False, bass="full")
+        self.assertEqual(result["bass_protection"]["shelf_cap_db"], 1.5)
+        for name, variant in result["variants"].items():
+            if name.startswith("full/"):
+                self.assertEqual(variant["bass_shelf"]["gain_db"], 1.5)
+            else:
+                self.assertIsNone(variant["bass_shelf"])
+        def allowed(center):
+            return _boost_decision(center, f, np.full_like(f, 3), np.ones_like(f),
+                                   140, {"bass": -19})["permitted"]
+        self.assertFalse(allowed(300))  # tuning window reaches the affected band
+        self.assertTrue(allowed(1000))
+
+    def test_incomplete_bass_evidence_blocks_shelf_and_low_boosts(self):
+        measurement = self.measurement(self.rolled_off(250))
+        measurement["channels"][1]["harmonic_bands_db"].clear()
+        result = optimize_peq(measurement, "neutral", internal_mic=True, bass="full")
+        self.assertFalse(result["measurement_evidence"]["bass_complete"])
+        self.assertLess(result["measurement_evidence"]["trusted_percent"], 100)
+        self.assertEqual(result["bass_shelf"]["gain_db"], 0)
+        for option, variant in result["variants"].items():
+            if option.startswith("full/"):
+                self.assertEqual(variant["bass_shelf"]["gain_db"], 0)
+        self.assertTrue(all(d["harmonic_allowance"] == 0 for d in result["boost_decisions"]
+                            if d["center_hz"] <= 250))
+
+    def test_unreliable_capture_changes_the_trusted_fraction(self):
+        m = self.measurement(self.rolled_off(250), uncertainty=3)
+        fit = optimize_peq(m, "neutral", internal_mic=False)
+        self.assertEqual(fit["measurement_evidence"]["trusted_percent"], 0)
+        m = self.measurement(self.rolled_off(250))
+        m["level_search"] = {"linearity": {"verdict": "compressed"}}
+        fit = optimize_peq(m, "neutral", internal_mic=False, bass="full")
+        self.assertEqual(fit["measurement_evidence"]["trusted_percent"], 0)
+        self.assertEqual(fit["bass_shelf"]["gain_db"], 0)
+        self.assertFalse(any(d["permitted"] for d in fit["boost_decisions"]))
+
+    def test_dynamic_shelf_is_independent_of_loudness_and_modeled_for_checks(self):
+        h = speaker_calibrate
+        m = self.measurement(self.rolled_off(250))
+        fit = optimize_peq(m, "neutral", internal_mic=True, bass="full")
+        profile = {"fit": fit, "measurement": m, "loudness_compensation": "off"}
+        self.assertTrue(h.needs_volume_tracker(profile))
+        for volume, gain in ((-18, 3), (-9, 3), (-4.5, 1.5), (0, 0), (3, 0)):
+            controls = h.graph_controls(fit, sink_volume_db=volume)
+            self.assertEqual(controls["bs_l:Gain"], gain)
+            self.assertEqual(controls["bs_r:Gain"], gain)
+            self.assertEqual(controls["loudcomp:enabled"], 0)
+            self.assertEqual(controls["limiter:g_in"], fit["input_gain_linear"])
+        with mock.patch.object(h, "np", np, create=True):
+            checked = h.fit_at_shelf_fraction(profile, 0)
+        np.testing.assert_allclose(checked["predicted_response_db"],
+                                   fit["variants"]["normal/protected"]["predicted_response_db"], atol=0.002)
+        self.assertEqual(fit["bass_shelf"]["gain_db"], 3)
+        self.assertFalse(h.needs_volume_tracker({"fit": dict(fit, bass_shelf=None)}))
 
     def test_full_bass_adds_a_paid_for_shelf_at_the_knee(self):
         response = np.full(self.frequencies.size, -30.0)
@@ -725,6 +789,13 @@ class VerificationTests(unittest.TestCase):
         self.assertNotIn("treble", report["model_error_db"]["bands"])
         self.assertIn("low mid", report["model_error_db"]["bands"])
 
+    def test_noise_cannot_earn_a_pass_or_trigger_refinement(self):
+        report = self.report(self.predicted, snr=np.zeros_like(self.frequencies))
+        self.assertEqual(report["verdict"], "inconclusive")
+        self.assertEqual(report["analysed_points"], 0)
+        self.assertFalse(any(report["usable"]))
+        np.testing.assert_array_equal(refinement_residual(report, self.frequencies), 0)
+
     def test_the_high_pass_region_is_never_judged(self):
         report = verification_report(
             self.frequencies, self.predicted, None,
@@ -810,6 +881,22 @@ class RawMeasurementTests(unittest.TestCase):
         self.assertEqual(applied[1], {"hb_out_l:Mult": 2.830895, "hb_out_r:Mult": 2.830895,
                                       "hb_out_l:Add": -1.415448, "hb_out_r:Add": -1.415448})
 
+    def test_check_refuses_an_unreadable_or_partially_muted_graph(self):
+        h = speaker_calibrate
+        apply = mock.Mock(side_effect=[False, True])
+        with mock.patch.multiple(h, service_active=lambda: True, tuning_node_id=lambda: 7,
+                                 live_controls=lambda node: {}, apply_controls_live=apply):
+            with self.assertRaisesRegex(ValueError, "Cannot read"):
+                with h.added_sound_silenced():
+                    self.fail("A check cannot trust an unreadable graph")
+            apply.assert_not_called()
+            live = {"hb_out_l:Mult": 2.0, "hb_out_r:Mult": 2.0}
+            with mock.patch.object(h, "live_controls", return_value=live):
+                with self.assertRaisesRegex(ValueError, "disable playback effects"):
+                    with h.added_sound_silenced():
+                        self.fail("A partial update cannot be measured")
+                apply.assert_called_with(live)
+
     def test_nothing_is_muted_when_nothing_is_inventing_sound(self):
         module = speaker_calibrate
         saved = {name: getattr(module, name) for name in (
@@ -861,6 +948,115 @@ class RefinementTests(unittest.TestCase):
                                if uncertainty is None else uncertainty).tolist(),
             "usable": (np.ones(size, dtype=bool) if usable is None else usable).tolist(),
         }
+
+    def test_smoothing_does_not_fill_unmeasured_gaps(self):
+        usable = (self.frequencies < 1100) | (self.frequencies > 1600)
+        residual = refinement_residual(self.check(self.error, usable=usable), self.frequencies)
+        np.testing.assert_array_equal(residual[~usable], 0)
+
+    def acoustic(self, response):
+        return dict(self.check(response), measurement_quality={"accepted": True},
+                    stale=False, verdict="pass", speaker_volume_db=-9,
+                    target_db=np.zeros_like(response).tolist())
+
+    def test_comparison_uses_one_target_and_ignores_level(self):
+        old = self.acoustic(self.error)
+        trial = self.acoustic(self.error * 0.6 + 9.0)
+        trial["target_db"] = self.error.tolist()
+        self.assertTrue(compare_checks(old, trial)["improved"])
+        self.assertTrue(compare_checks(self.acoustic(self.error * 0.6), old)["worse"])
+        self.assertFalse(compare_checks(old, self.acoustic(self.error - 3))["improved"])
+        regression = self.acoustic(np.where(self.frequencies < 300, 2.0, 0.0))
+        self.assertTrue(compare_checks(old, regression)["band_regression"])
+        self.assertFalse(compare_checks(old, regression)["improved"])
+
+    def test_comparison_rejects_unreliable_or_unmatched_checks(self):
+        old = self.acoustic(self.error)
+        trial = self.acoustic(self.error * 0.6)
+        for change in (dict(stale=True), dict(speaker_volume_db=-15),
+                       dict(usable=(self.frequencies > 1200).tolist()),
+                       dict(measurement_quality={"accepted": False}),
+                       dict(level_search={"linearity": {"verdict": "compressed"}}),
+                       dict(frequency_hz=[800]), dict(verdict="inconclusive")):
+            self.assertIsNone(compare_checks(old, dict(trial, **change)))
+
+    def test_live_trial_restores_controls_and_only_commits_a_real_improvement(self):
+        h = speaker_calibrate
+        original = {"speaker": {"name": "alsa_output.test"}, "microphone": {"name": "mic"}}
+        trial = dict(original, fit={}, measurement={"refinement": {}})
+        controls = mock.Mock(return_value=True)
+        measured = mock.Mock()
+        install = mock.Mock()
+        proposal = mock.Mock()
+        with (tempfile.TemporaryDirectory() as folder, mock.patch.multiple(
+                h, create=True, DATA=Path(folder), VERIFICATION=Path(folder)/"verification.json",
+                load_profile=lambda path: original, refine_from_check=lambda persist: trial,
+                load_verification=lambda: self.acoustic(self.error), compare_checks=compare_checks,
+                compare_state=lambda: {"bypass": False}, graph_kind=lambda: "calibrator",
+                running_target=lambda: "alsa_output.test", service_active=lambda: True,
+                sink_volume_db=lambda sink: -9, refuse_playing_speakers=lambda sinks: None,
+                graph_controls=lambda *args, **kwargs: {"gain": 2}, tuning_node_id=lambda: 4,
+                live_controls=lambda node: {"gain": 1}, apply_controls_live=controls,
+                measure_check=measured, install_now=install, save_proposal=proposal)):
+            measured.side_effect = ValueError("mic disconnected")
+            with self.assertRaisesRegex(ValueError, "mic disconnected"):
+                h.verified_refinement()
+            self.assertEqual(controls.call_args_list, [mock.call({"gain": 2}), mock.call({"gain": 1})])
+            measured.side_effect = None
+            measured.return_value = self.acoustic(1.3 * self.error)
+            self.assertTrue(h.verified_refinement()["unchanged"])
+            controls.assert_called_with({"gain": 1})
+            install.assert_not_called()
+            proposal.assert_not_called()
+            self.assertFalse(h.VERIFICATION.exists())
+            measured.return_value = self.acoustic(0.5 * self.error)
+            accepted = h.verified_refinement()
+            self.assertTrue(accepted["measurement"]["refinement"]["verified"]["improved"])
+            install.assert_called_once_with(accepted)
+            proposal.assert_called_once_with(accepted)
+            self.assertEqual(json.loads(h.VERIFICATION.read_text()), measured.return_value)
+
+    def test_forecast_uses_only_the_change_in_eq_on_the_measured_grid(self):
+        resonance = np.where(self.frequencies > 3000, 4.0, 0.0)
+        check = dict(self.check(resonance), target_db=np.zeros_like(resonance))
+        grid = self.frequencies[::2]
+        current = {"correction_response_db": np.full_like(grid, -3.0)}
+        def forecast(delta):
+            candidate = {"correction_response_db": current["correction_response_db"] + delta}
+            return forecast_refinement(check, grid, current, candidate)
+        self.assertIsNone(forecast(0.0))
+        self.assertIsNone(forecast(4.0))  # A volume change cannot improve the shape.
+        self.assertIsNone(forecast(resonance[::2]))
+        self.assertIsNone(forecast(-0.02 * resonance[::2]))
+        result = forecast(-resonance[::2])
+        self.assertLess(result["projected_db"], 0.4)
+        self.assertGreater(result["before_db"], 1.0)
+        # An improved average cannot buy a new problem in the bass.
+        self.assertIsNone(forecast(-resonance[::2] + np.where(grid < 250, 2.0, 0.0)))
+
+    def test_refinement_compares_both_steps_and_only_saves_the_winner(self):
+        h = speaker_calibrate
+        profile = {"measurement": {"frequency_hz": self.frequencies.tolist()},
+                   "microphone": {}, "speaker": {}, "fit": {}}
+        check = dict(self.check(self.error), measurement_quality={"accepted": True})
+        def trial(sink, mic, channel, voicing, measurement, *args, persist):
+            self.assertFalse(persist)
+            return {"measurement": measurement, "fit": {"optimizer_success": True}}
+        with (mock.patch.object(h, "load_profile", return_value=profile),
+              mock.patch.object(h, "load_verification", return_value=check),
+              mock.patch.object(h, "profile_from_measurement", side_effect=trial),
+              mock.patch.object(h, "load_dsp"),
+              mock.patch.object(h, "np", np, create=True),
+              mock.patch.object(h, "refinement_residual", return_value=self.error, create=True),
+              mock.patch.object(h, "apply_refinement", side_effect=lambda m, r: dict(m), create=True),
+              mock.patch.object(h, "forecast_refinement", create=True) as forecast,
+              mock.patch.object(h, "save_proposal") as save):
+            forecast.side_effect = [None, None, {"projected_db": 1.1}, {"projected_db": 1.4}]
+            self.assertTrue(h.refine_from_check()["unchanged"])
+            save.assert_not_called()
+            best = h.refine_from_check()
+            save.assert_called_once_with(best)
+            self.assertEqual(best["measurement"]["refinement"]["step_fraction"], 0.5)
 
     def test_the_residual_follows_what_the_check_saw(self):
         residual = refinement_residual(self.check(self.error), self.frequencies)
@@ -1141,6 +1337,26 @@ class LoudnessCompensationTests(unittest.TestCase):
         import math
         return (controls["loudcomp:volume"]
                 + 20 * math.log10(controls["limiter:g_in"] / base_gain))
+
+    def test_volume_with_decimal_commas(self):
+        reading = ("Volume: front-left: 46261 / 71% / -9,08 dB, "
+                   "front-right: 36044 / 55% / -15,58 dB")
+        self.assertAlmostEqual(speaker_calibrate.parse_sink_volume_db(reading), -9.08)
+
+    def test_check_removes_only_the_makeup_that_was_applied(self):
+        helper = speaker_calibrate
+        for volume in (-9.08, -3.0, 0.0):
+            with self.subTest(volume=volume):
+                running = helper.loudness_controls(volume, True, 1.188502)
+                with (mock.patch.object(helper, "service_active", return_value=True),
+                      mock.patch.object(helper, "tuning_node_id", return_value=7),
+                      mock.patch.object(helper, "live_controls", return_value=running),
+                      mock.patch.object(helper, "apply_controls_live", return_value=True) as apply):
+                    with helper.added_sound_silenced():
+                        quiet = apply.call_args.args[0]
+                        self.assertEqual(quiet["loudcomp:enabled"], 0)
+                        self.assertAlmostEqual(quiet["limiter:g_in"], 1.188502, places=5)
+                    self.assertEqual(apply.call_args.args[0], running)
 
     def test_the_volume_is_read_from_what_pactl_prints(self):
         # The number and its unit are separate words, and every channel is
@@ -1466,6 +1682,14 @@ class MeasurementSupportTests(unittest.TestCase):
         # The command installs what is actually missing, not everything.
         for package in support["missing"]:
             self.assertIn(package, support["command"])
+
+    def test_rtkit_is_offered_without_blocking_measurement(self):
+        with mock.patch.object(speaker_calibrate, "RTKIT_PROBE") as probe:
+            probe.exists.return_value = False
+            support = speaker_calibrate.measurement_support()
+        self.assertEqual(support["recommended"], ["rtkit"])
+        self.assertNotIn("rtkit", support["missing"])
+        self.assertIn("rtkit", support["command"].split())
 
     def test_the_limiter_package_is_checked_by_its_own_file(self):
         # It is not a Python module, so importing proves nothing about it.
@@ -2373,6 +2597,21 @@ class TrackerRampTests(unittest.TestCase):
         self.tracker.node = 7
         self.tracker.input_gain = 1.0
 
+    def test_shelf_tracks_with_compensation_off(self):
+        self.tracker.fit = {"bass_protection": {"shelf_cap_db": 2.4}, "bass_shelf": {"gain_db": 2.4}}
+        self.tracker.compensation = False
+        self.helper.dynamic_bass_controls = speaker_calibrate.dynamic_bass_controls
+        with mock.patch.object(self.module.time, "sleep"):
+            self.tracker.apply(-10)
+            self.tracker.apply(0)
+        gains = [c["bs_l:Gain"] for _, c in self.helper.writes]
+        self.assertEqual(gains, sorted(gains, reverse=True))
+        self.assertGreater(len(gains), 2)
+        self.assertEqual((gains[0], gains[-1]), (2.4, 0))
+        for _, controls in self.helper.writes:
+            self.assertEqual(controls["bs_l:Gain"], controls["bs_r:Gain"])
+            self.assertEqual(controls.get("loudcomp:enabled", 0), 0)
+
     def test_the_first_level_is_applied_in_one_write(self):
         with mock.patch.object(self.module.time, "sleep"):
             self.assertTrue(self.tracker.apply(-20.0))
@@ -2461,6 +2700,19 @@ class TrackerSessionTests(unittest.TestCase):
     def ramp(self, target):
         with mock.patch.object(self.module.time, "sleep"):
             return self.tracker.apply(target)
+
+    def test_volume_events_leave_bypass_alone(self):
+        self.tracker.helper.compare_state = lambda: {"bypass": True}
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertIsNone(self.tracker.applied_db)
+        self.assertEqual(FakeSession.opened, 0)
+
+    def test_dead_control_client_is_not_a_successful_write(self):
+        session = speaker_calibrate.ControlSession(["/usr/bin/false"])
+        try:
+            self.assertFalse(session.write(7, {"limiter:g_in": 1.0}))
+        finally:
+            session.close()
 
     def test_a_ramp_is_written_through_one_session(self):
         self.assertTrue(self.ramp(-6.5))

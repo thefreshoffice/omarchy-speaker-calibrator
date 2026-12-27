@@ -146,12 +146,28 @@ def public_payload(shared, verification=None):
     if not hardware["sys_vendor"] or not hardware["product_name"]:
         raise NotAPublicProfile("the firmware does not name this machine, so nobody could find the profile")
 
+    profile, public = _profile_fields(source, verification, shared.get("plugin_version"))
+    created = profile["created_at"]
+    payload = {
+        "format": shared.get("format"),
+        "name": f"{hardware['label']} · {public['microphone_kind']} · {created}",
+        "plugin_version": profile["plugin_version"],
+        "hardware": hardware,
+        "public": public,
+        "profile": profile,
+    }
+    if len(json.dumps(payload, separators=(",", ":"))) > PUBLIC_LIMIT_BYTES:
+        raise NotAPublicProfile("larger than any calibration this plugin writes")
+    return payload
+
+
+def _profile_fields(source, verification, fallback_version=None):
     profile = {key: _numbers_only(source.get(key)) for key in PROFILE_KEPT if key in source}
     created = str(source.get("created_at") or "")[:10]
     if not DATE.fullmatch(created):
         raise NotAPublicProfile("the measurement date is not a date")
     profile["created_at"] = created            # the day is enough; the second is nobody's business
-    version = str(source.get("plugin_version") or shared.get("plugin_version") or "")
+    version = str(source.get("plugin_version") or fallback_version or "")
     profile["plugin_version"] = version if VERSION.fullmatch(version) else "0.0.0"
     quality = source.get("quality") if isinstance(source.get("quality"), dict) else {}
     # The warnings themselves are sentences and stay at home; how many there
@@ -200,17 +216,13 @@ def public_payload(shared, verification=None):
         }
         if checked["verdict"]:
             public["verification"] = checked
-    payload = {
-        "format": shared.get("format"),
-        "name": f"{hardware['label']} · {public['microphone_kind']} · {created}",
-        "plugin_version": profile["plugin_version"],
-        "hardware": hardware,
-        "public": public,
-        "profile": profile,
-    }
-    if len(json.dumps(payload, separators=(",", ":"))) > PUBLIC_LIMIT_BYTES:
-        raise NotAPublicProfile("larger than any calibration this plugin writes")
-    return payload
+    return profile, public
+
+
+def local_score(source, verification):
+    """Use the registry formula offline, even without firmware identification."""
+    profile, public = _profile_fields(source, verification)
+    return objective_score({"profile": profile, "public": public})
 
 
 def microphone_kind(microphone):

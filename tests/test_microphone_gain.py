@@ -181,6 +181,62 @@ class LevelSearchWithGainTests(GainTestCase):
                     SINK, MIC, "all", 2, gain=managed if gain else None)
                 return found, list(self.pipewire.values)
 
+    def weak(self):
+        return search("limited-by-maximum-level", -6.0, [
+            {"level_dbfs": -6.0, "peak_dbfs": -29.1, "prominence_db": 20, "clipped_samples": 0}])
+
+    def test_weak_signal_is_reprobed_below_unity_then_restored(self):
+        self.pipewire.values = [56000, 42000]
+        result, during = self.find([self.weak(), search("converged", -10)])
+        self.assertEqual(during, [65536, 49152])
+        self.assertEqual(self.pipewire.values, [56000, 42000])
+        self.assertGreater(result["microphone_gain_db"], 0)
+        self.assertEqual(result["status"], "converged")
+
+    def test_raise_is_bounded_and_failure_restores_both_channels(self):
+        self.pipewire.values = [23000, 20000]
+        with self.assertRaises(speaker_calibrate.NoSignal):
+            self.find([self.weak(), search("no-signal")])
+        self.assertEqual(int(self.pipewire.calls[0][3]), round(23000 * 10 ** (12/60)))
+        self.assertEqual(self.pipewire.values, [23000, 20000])
+
+    def test_no_boost_above_unity_or_on_noise_or_clipping(self):
+        for volume, patch in [(65536, {}), (30000, {"prominence_db": 7}),
+                              (30000, {"clipped_samples": 1})]:
+            self.pipewire.values = [volume, volume]
+            weak = self.weak()
+            weak["attempts"][0].update(patch)
+            self.find([weak])
+        self.assertEqual(self.pipewire.calls, [])
+
+    def test_weak_compressed_probe_stops_before_full_sweeps(self):
+        weak = dict(self.weak(), linearity={"verdict": "compressed"})
+        with (mock.patch.object(speaker_calibrate, "find_measurement_level", return_value=weak),
+              mock.patch.object(speaker_calibrate, "record_while_playing") as recorder):
+            with self.assertRaisesRegex(ValueError, "compressed"):
+                speaker_calibrate._measure_at_found_level(SINK, MIC, 0, 1, None, None, None, None, None)
+            recorder.assert_not_called()
+        speaker_calibrate.check_probe_quality(dict(weak, linearity={"verdict": "linear"}))
+
+    def test_retry_uses_the_two_clean_levels_seen_on_framework_12(self):
+        from calibration_dsp import LevelSearchPolicy, level_linearity
+        weak = dict(self.weak(), linearity={"verdict": "compressed"})
+        probes = {-12: (-45.94, 13.39), -6: (-40.16, 18.95)}
+        def probe(level):
+            rms, prominence = probes[level]
+            return dict(loud_rms_dbfs=rms, prominence_db=prominence, clipped_samples=0,
+                        peak_dbfs=rms+10, background_rms_dbfs=-55)
+        with (mock.patch.object(speaker_calibrate, "LevelSearchPolicy", LevelSearchPolicy, create=True),
+              mock.patch.object(speaker_calibrate, "level_linearity", level_linearity, create=True)):
+            speaker_calibrate.confirm_weak_probe(weak, probe)
+            self.assertEqual(weak["linearity"]["verdict"], "linear")
+            self.assertEqual(weak["initial_linearity"]["verdict"], "compressed")
+            speaker_calibrate.check_probe_quality(weak)
+            weak["linearity"] = weak.pop("initial_linearity")
+            speaker_calibrate.confirm_weak_probe(weak, lambda level: dict(probe(level), clipped_samples=3))
+            with self.assertRaisesRegex(ValueError, "compressed"):
+                speaker_calibrate.check_probe_quality(weak)
+
     def test_a_hot_microphone_is_turned_down_until_the_search_settles(self):
         found, during = self.find([search("background-too-loud"), search("converged", -32.0, [
             {"level_dbfs": -24.0, "clipped_samples": 40, "prominence_db": 20.0},
