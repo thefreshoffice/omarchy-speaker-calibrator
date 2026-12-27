@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sandbox  # noqa: E402,F401  (keeps every test off this machine's calibrator)
 
+import calibration_dsp  # noqa: E402
 from calibration_dsp import (  # noqa: E402
     LEVEL_SEARCH_ABORT_STATUSES,
     LevelSearchPolicy,
@@ -733,6 +734,36 @@ class LevelSearchTests(unittest.TestCase):
             self.fake_microphone(8.0), start_level_dbfs=-24.0, bounds=(-36.0, -6.0)
         )
         self.assertEqual(level_search_advice(search), ([], []))
+
+class RepeatedDirectSoundTests(unittest.TestCase):
+    """A desk reflection as strong as the direct sound must not move the gate between repeats."""
+
+    RATE = 48000
+
+    def impulses(self, strengths, shifts=(0, 0, 0)):
+        found = []
+        for second, shift in zip(strengths, shifts):
+            impulse = np.zeros(8192)
+            impulse[2400 + shift] = 1.0
+            impulse[2433 + shift] = second              # 0.7 ms later
+            found.append(impulse)
+        return found
+
+    def test_near_equal_arrivals_give_every_repeat_the_first_one(self):
+        impulses = self.impulses((0.98, 1.02, 0.99))
+        self.assertEqual([calibration_dsp.locate_direct_sound(item, self.RATE, 2400) for item in impulses],
+                         [2400, 2433, 2400])            # chosen one by one, they disagree
+        self.assertEqual(calibration_dsp.locate_repeated_direct_sound(impulses, self.RATE, 2400), [2400] * 3)
+
+    def test_a_repeat_that_starts_elsewhere_is_followed(self):
+        impulses = self.impulses((1.02, 1.02, 0.98), (0, 33, -5))
+        self.assertEqual(calibration_dsp.locate_repeated_direct_sound(impulses, self.RATE, 2400),
+                         [2400, 2433, 2395])
+
+    def test_a_weak_ripple_before_the_direct_sound_is_not_taken_for_it(self):
+        impulses = self.impulses((3.0, 3.0, 3.0))
+        self.assertEqual(calibration_dsp.locate_repeated_direct_sound(impulses, self.RATE, 2400), [2433] * 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -315,6 +315,45 @@ def locate_direct_sound(
     return low + int(np.argmax(np.abs(impulse[low:high])))
 
 
+# A reflection off the desk can arrive as strong as the direct sound, a
+# fraction of a millisecond later.  The first arrival at least this strong
+# compared with the largest one is the direct sound.
+DIRECT_SOUND_SHARE = 0.6
+DIRECT_SOUND_LOOKBACK_SECONDS = 0.002
+REPEAT_ALIGNMENT_SECONDS = 0.003
+
+
+def first_strong_arrival(impulse: np.ndarray, rate: int, largest: int) -> int:
+    """The earliest peak close in strength to the ``largest`` one just after it."""
+    low = max(1, largest - int(round(DIRECT_SOUND_LOOKBACK_SECONDS * rate)))
+    level = np.abs(impulse)
+    for index in range(low, largest):
+        if (level[index] >= DIRECT_SOUND_SHARE * level[largest]
+                and level[index] >= level[index - 1] and level[index] > level[index + 1]):
+            return index
+    return int(largest)
+
+
+def locate_repeated_direct_sound(impulses: list[np.ndarray], rate: int, nominal_index: int) -> list[int]:
+    """The direct sound in every repeat of one speaker's sweep, at the same point of each.
+
+    Chosen per repeat, two arrivals of nearly equal strength let noise pick
+    the first in one sweep and the second in the next.  The gate then starts
+    elsewhere, and identical sound reads as several decibels of difference.
+    The repeats are lined up with each other first, and the point is chosen
+    once, on their median.
+    """
+    reach = int(round(REPEAT_ALIGNMENT_SECONDS * rate))
+    low = max(reach, nominal_index - int(round(0.005 * rate)) - reach)
+    high = min(impulses[0].size - reach, nominal_index + int(round(0.03 * rate)) + reach)
+    reference = impulses[0][low:high]
+    lags = [int(np.argmax(signal.correlate(impulse[low - reach:high + reach], reference, mode="valid"))) - reach
+            for impulse in impulses]
+    common = np.median(np.vstack([np.roll(impulse, -lag) for impulse, lag in zip(impulses, lags)]), axis=0)
+    shared = first_strong_arrival(common, rate, locate_direct_sound(common, rate, nominal_index))
+    return [shared + lag for lag in lags]
+
+
 def gated_magnitude_db(
     impulse: np.ndarray,
     rate: int,
@@ -802,18 +841,25 @@ def analyse_capture(
     )
     noise_floor = noise_floor + calibration_curve
 
+    segments = [_drift_corrected_segment(filtered, start - pre_frames, segment_frames, clock_ratio)
+                for start in starts]
+    arrivals: dict[int, int] = {}
+    for output_channel in (0, 1):
+        indices = [index for index, event in enumerate(schedule) if event["output_channel"] == output_channel]
+        found = locate_repeated_direct_sound(
+            [deconvolve(segments[index], sweep, spec)[0] for index in indices], spec.rate, pre_frames)
+        arrivals.update(zip(indices, found))
+
     per_channel: dict[int, list[dict]] = {0: [], 1: []}
-    for event, start, correlation in zip(schedule, starts, correlations):
-        segment = _drift_corrected_segment(
-            filtered, start - pre_frames, segment_frames, clock_ratio
-        )
+    for index, (event, start, correlation) in enumerate(zip(schedule, starts, correlations)):
+        segment = segments[index]
         sweep_part = segment[pre_frames:pre_frames + sweep.size]
         raw_part = _drift_corrected_segment(
             capture, start - pre_frames, segment_frames, clock_ratio
         )[pre_frames:pre_frames + sweep.size]
         impulse, curve, peak_index = regularized_response(
             segment, sweep, spec, frequencies,
-            gate_cycles=gate_cycles, nominal_peak_index=pre_frames,
+            gate_cycles=gate_cycles, nominal_peak_index=arrivals[index], locate_peak=False,
         )
         curve += calibration_curve
         segment_rms = rms(sweep_part)
