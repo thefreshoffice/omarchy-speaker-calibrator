@@ -1111,6 +1111,7 @@ class StartupCostTests(unittest.TestCase):
             f"spec = importlib.util.spec_from_file_location('sc', {self.HELPER!r});"
             "module = importlib.util.module_from_spec(spec);"
             "spec.loader.exec_module(module);"
+            "module.LIMITER_PROBE = module.Path(module.__file__);"  # stand in for the installed file
             "module.load_dsp();"
             "print('numpy' in sys.modules, callable(module.optimize_peq), module.SweepSpec().rate)"
         )
@@ -1473,7 +1474,7 @@ class MeasurementSupportTests(unittest.TestCase):
         present = speaker_calibrate.LIMITER_PROBE.exists()
         self.assertEqual("lsp-plugins-lv2" not in support["missing"], present)
 
-    def test_available_matches_what_can_actually_be_imported(self):
+    def test_available_requires_the_python_modules_and_the_limiter(self):
         support = speaker_calibrate.measurement_support()
         try:
             import numpy  # noqa: F401
@@ -1481,8 +1482,9 @@ class MeasurementSupportTests(unittest.TestCase):
             importable = True
         except Exception:
             importable = False
-        self.assertEqual(support["available"], importable)
-        self.assertEqual(support["missing"] == [], importable)
+        ready = importable and speaker_calibrate.LIMITER_PROBE.exists()
+        self.assertEqual(support["available"], ready)
+        self.assertEqual(support["missing"] == [], ready)
 
     def test_measuring_without_it_explains_itself(self):
         # A press of Calibrate on a fresh machine used to end in an ImportError
@@ -2002,7 +2004,9 @@ class LevelVariantTests(CalibrationOptimizerTests):
         measurement["frequency_hz"] = self.frequencies.tolist()
         profile = {"fit": {k: v for k, v in fit.items() if k != "variants"}, "measurement": measurement,
                    "bass": "full", "loudness": "matched", "safety": {}}
-        computed = speaker_calibrate.level_variant_for(profile, "normal", "protected")
+        with mock.patch.object(speaker_calibrate, "LIMITER_PROBE") as limiter:
+            limiter.exists.return_value = True
+            computed = speaker_calibrate.level_variant_for(profile, "normal", "protected")
         stored = fit["variants"]["normal/protected"]
         for field in ("headroom_db", "makeup_db", "net_input_gain_db", "input_gain_linear"):
             self.assertAlmostEqual(computed[field], stored[field], places=2, msg=field)

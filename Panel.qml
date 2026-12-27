@@ -2018,10 +2018,7 @@ Panel {
             width: parent.width
             spacing: Style.space(6)
 
-            // Measuring needs numpy and scipy, which Omarchy does not ship.
-            // Without them everything here works except the one thing the
-            // plugin is for, so it is offered rather than discovered by
-            // pressing Calibrate and getting an error.
+            // The limiter also matters when playing a saved calibration.
             Column {
               width: parent.width
               spacing: Style.space(6)
@@ -2031,12 +2028,12 @@ Panel {
               Text {
                 textFormat: Text.PlainText
                 width: parent.width
-                text: "This machine is missing "
-                  + (service.status.measurementSupport
-                      ? (service.status.measurementSupport.missing || []).join(", ")
-                      : "")
-                  + ". They come from Omarchy's own packages, not the AUR. The panel "
-                  + "and an existing calibration work without them; measuring does not."
+                readonly property var missing: (service.status.measurementSupport || {}).missing || []
+                text: "This machine is missing " + missing.join(", ")
+                  + (missing.indexOf("lsp-plugins-lv2") >= 0
+                      ? ". Playback needs the LSP limiter, including for saved calibrations."
+                      : ". New measurements need NumPy and SciPy. You can still play saved calibrations.")
+                  + " Install the missing packages from Omarchy's own repositories."
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
@@ -2047,7 +2044,7 @@ Panel {
                 width: parent.width
                 bordered: true
                 iconText: "󰄠"
-                text: "Install measurement support"
+                text: "Install missing packages"
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 enabled: !service.busy

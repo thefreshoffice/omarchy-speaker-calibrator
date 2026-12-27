@@ -58,6 +58,7 @@ class LibraryTestCase(unittest.TestCase):
         self.data.mkdir(mode=0o700)
         self.config = root / "config"
         paths = {
+            "LIMITER_PROBE": root / "limiter_stereo.ttl",
             "DATA": self.data, "PROFILE": self.data / "active-profile.json",
             "PROPOSAL": self.data / "proposed-profile.json",
             "PREVIOUS_PROFILE": self.data / "previous-profile.json",
@@ -68,6 +69,7 @@ class LibraryTestCase(unittest.TestCase):
         }
         for name, value in paths.items():
             self.patch(name, value)
+        helper.LIMITER_PROBE.touch()
         self.activated = []
         if self.fake_activate:
             self.patch("activate_profile", lambda item: self.activated.append(item["created_at"]) or "live")
@@ -144,6 +146,16 @@ class AddingAndPlayingTests(LibraryTestCase):
         self.assertEqual(helper.load_profile(helper.PROFILE)["library_id"], first)
         self.assertEqual([row["id"] for row in self.rows() if row["playing"]], [first])
         self.assertEqual(self.rows()[0]["id"], first)
+
+    def test_missing_limiter_leaves_the_playing_calibration_and_library_alone(self):
+        first = self.install(profile("2026-11-01T10:00:00+00:00"))
+        self.install(profile("2026-11-02T10:00:00+00:00", gain=-3.0))
+        before = helper.PROFILE.read_bytes(), helper.LIBRARY_INDEX.read_bytes()
+        helper.LIMITER_PROBE.unlink()
+        with self.assertRaisesRegex(SystemExit, "omarchy pkg add lsp-plugins-lv2"):
+            helper.library_play(first)
+        self.assertEqual(self.activated, [])
+        self.assertEqual((helper.PROFILE.read_bytes(), helper.LIBRARY_INDEX.read_bytes()), before)
 
     def test_playing_what_already_plays_changes_nothing(self):
         first = self.install(profile("2026-11-01T10:00:00+00:00"))
