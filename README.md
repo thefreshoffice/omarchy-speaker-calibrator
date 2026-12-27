@@ -94,7 +94,7 @@ asahi-audio update replaces it.
    before is right under it: click it to hear it again, and click the new one
    to come back.
 5. **Check this calibration.** Leave the mic in place and the volume unchanged.
-   A conclusive check shows a score out of 100 and the change in target error.
+   A conclusive check shows a score out of 100 and how much closer to the target it is.
 
 ![Speaker Calibrator showing a checked result, sharing, five sound switches and the equalizer](screenshot.png)
 
@@ -280,8 +280,11 @@ same channels: another microphone would measure the difference between two
 microphones, not between the speakers and the plan. If that microphone is not
 connected, the button says so and waits. Checks temporarily silence Deep bass and Loudness to isolate
 the fitted filters. The panel reports a score out of 100 for a conclusive
-check. Measurement confidence separately shows the percentage of usable
+check, and how much closer to the target the sound measures. A built-in
+microphone is enough for this; an external one can refine the result further.
+**Fine correction** under Measurement details shows the percentage of usable
 frequency points that meet the optimizer's confidence threshold for boosting.
+It says how finely the plugin may correct, not how good the result is.
 
 **Improve from the check** tries two fits using half and all of the reliable
 difference between the prediction and the check. It projects each change in
@@ -514,8 +517,9 @@ it works for adds a little. The
 page per machine with every profile's graph.
 
 After a local calibration, **Check this calibration** and **Share with
-everyone** appear above the sound switches. You can share before checking.
-The panel labels unchecked results. A conclusive check displays a local
+everyone** appear above the sound switches, with a built-in microphone as
+much as with an external one. The panel recommends the check first; you can
+share without it, but not after a check that failed. A conclusive check displays a local
 score out of 100, calculated without a network request or community votes.
 A check can contribute up to 28 points. Changing Fuller bass or the gain
 setting makes the old check stale until you switch back or run a new one.
@@ -603,15 +607,18 @@ and neither happens by itself:
   GitHub sees your address and which model's list was asked for, as any web
   server would. After a no, or with **Look online for shared calibrations** switched off, nothing is requested.
 - **Sharing your calibration.** Only when you press **Share with
-  everyone**, which the first time shows what it sends: the filters, the
+  everyone** and then agree. Every time, it first names the GitHub account that
+  is signed in on this computer, under which the calibration is stored
+  publicly, and sends nothing until you agree to that account; if another one
+  is signed in by then, it asks again. It sends: the filters, the
   measured and corrected curves, how the measurement went, your machine's model
   as its firmware names it (vendor, product, SKU, board), and the name PipeWire
   gives the laptop's own speakers, which is their place on the board (for
   example `alsa_output.pci-0000_00_1f.3.analog-stereo`). It never contains your
   user name, a path, a microphone's name, the name of a USB or Bluetooth
   output, a serial number, a recording, or free text of any kind. The press
-  first asks the GitHub command line tool (`/usr/bin/gh`) whether it is signed
-  in, which reaches GitHub. If it is, the plugin hands that tool the profile on
+  first asks the GitHub command line tool (`/usr/bin/gh`) which account is
+  signed in, which reaches GitHub. If it is, the plugin hands that tool the profile on
   its standard input and the tool submits it under your account; the plugin
   never sees your token, and starts the tool without the environment's `PATH`,
   proxy, host or token settings, always for `github.com`. Without the tool, the

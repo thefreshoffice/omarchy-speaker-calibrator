@@ -4409,7 +4409,7 @@ def registry_state():
     if not isinstance(state, dict):
         return {}
     kept = {"lookup": state.get("lookup") if state.get("lookup") in ("allowed", "declined") else None,
-            "share_explained": state.get("share_explained") is True, "uploads": {}}
+            "uploads": {}}
     uploads = state.get("uploads") if isinstance(state.get("uploads"), dict) else {}
     for identifier, url in list(uploads.items())[:20]:
         if isinstance(identifier, str) and REGISTRY_ID.fullmatch(identifier) and isinstance(url, str) \
@@ -4591,7 +4591,7 @@ def registry_lookup(refresh=False):
 def registry_cached():
     """What the last lookup found, without asking anyone: for the status the panel polls."""
     state = registry_state()
-    found = {"consent": state.get("lookup"), "profiles": [], "share_explained": state.get("share_explained"),
+    found = {"consent": state.get("lookup"), "profiles": [],
              "uploads": state.get("uploads", {}), "uploads_listed": uploads_listed(state)}
     if state.get("lookup") != "allowed":
         return found
@@ -4762,33 +4762,48 @@ def run_bounded(argv, *, input_text=None, env=None, seconds=GH_TIMEOUT_SECONDS, 
     return proc.returncode, kept[proc.stdout].decode("utf-8", "replace"), kept[proc.stderr].decode("utf-8", "replace")
 
 
-def gh_signed_in():
+GH_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
+
+
+def gh_account():
+    """The GitHub account an upload would be published under, or None when not signed in.
+
+    A machine can hold several sign-ins, a private and a work one, and only
+    one is active.  The name comes from GitHub itself, so what the user agrees
+    to is the account the issue will carry.
+    """
     if not Path(GH).exists():
-        return False
+        return None
     try:
-        return run_bounded([GH, "auth", "status", "--hostname", "github.com"], env=gh_environment())[0] == 0
+        returncode, stdout, _ = run_bounded(
+            [GH, "api", "user", "--hostname", "github.com", "--jq", ".login"], env=gh_environment())
     except ToolFailed:
-        return False
+        return None
+    login = stdout.strip()
+    return login if returncode == 0 and GH_LOGIN.fullmatch(login) else None
 
 
 def share_status():
     """What Share can do here, and what it would send; asks nobody anything."""
     public, identifier, text = public_profile()
     state = registry_state()
+    account = gh_account()
     return {
         "id": identifier, "name": public["name"], "bytes": len(text),
         "microphone_kind": public["public"]["microphone_kind"],
         "checked": (public["public"].get("verification") or {}).get("verdict"),
         "score": share.objective_score(public),
-        "one_press": gh_signed_in(), "explained": state.get("share_explained"),
+        "one_press": account is not None, "account": account,
         "uploaded": state.get("uploads", {}).get(identifier),
         "registry": f"https://github.com/{share.REGISTRY_REPOSITORY}",
     }
 
 
-def share_upload():
+def share_upload(account):
     """Submit the calibration that is playing to the registry through the user's own GitHub sign-in.
 
+    ``account`` is the one the user agreed to publish under; when another is
+    signed in by now, nothing is sent.
     The `gh` tool does the signing in and holds the token; this process never
     sees it.  The profile goes to it on standard input.
     """
@@ -4797,8 +4812,12 @@ def share_upload():
     if identifier in state.get("uploads", {}):
         return {"url": state["uploads"][identifier], "id": identifier,
                 "message": "This calibration is already shared."}
-    if not gh_signed_in():
+    current = gh_account()
+    if current is None:
         raise SystemExit("The GitHub tool is not signed in here; use Share via the browser instead.")
+    if current != account:
+        raise SystemExit(f"The GitHub account signed in here is now {current}, so nothing was sent. "
+                         "Press Share again to see and agree to that.")
     body = ("Shared from the Omarchy Speaker Calibrator panel.\n\n### Profile\n\n```text\n" + text + "\n```\n")
     # What is published is numbers and a handful of fixed words.  Should anything
     # shaped like a credential ever be in it, nothing is sent.
@@ -4823,16 +4842,18 @@ def share_upload():
     source = (load_profile(PROFILE) or {}).get("library_id")
     if isinstance(source, str) and LIBRARY_ID.fullmatch(source):
         sources[identifier] = source
-    write_registry_state(uploads=uploads, upload_sources=sources, share_explained=True)
+    write_registry_state(uploads=uploads, upload_sources=sources)
     return {"url": found.group(0), "id": identifier,
             "message": "Shared. It is checked and published within a minute or two; the link shows how it went."}
 
 
-def share_press(confirmed=False):
+def share_press(confirmed=False, account=None):
     """Everything the Share button does, decided on the press and never before it.
 
-    The first time it answers with what would be sent, and sends nothing;
-    pressed again it shares.  With the GitHub tool signed in that is an upload,
+    The first press answers with what would be sent and under which GitHub
+    account, and sends nothing; only agreeing to exactly that shares.  It asks
+    for every calibration, because each one is published for good and the
+    signed-in account can have changed since the last.  With the GitHub tool signed in that is an upload,
     otherwise the profile goes to the clipboard for the registry's form.  Even
     asking the tool whether it is signed in reaches GitHub, which is why none
     of this runs when the panel merely opens.
@@ -4842,14 +4863,15 @@ def share_press(confirmed=False):
     if identifier in state.get("uploads", {}):
         return {"state": "uploaded", "url": state["uploads"][identifier], "id": identifier,
                 "message": "This calibration is already shared."}
-    one_press = gh_signed_in()
-    if not state.get("share_explained") and not confirmed:
-        return {"state": "confirm", "one_press": one_press, "id": identifier, "name": public["name"],
+    current = gh_account()
+    one_press = current is not None
+    if not confirmed or (account or None) != current:
+        return {"state": "confirm", "one_press": one_press, "account": current, "id": identifier, "name": public["name"],
                 "score": share.objective_score(public), "words": share.score_words(public),
                 "band": share.score_band(share.objective_score(public)),
                 "checked": (public["public"].get("verification") or {}).get("verdict")}
     if one_press:
-        return {"state": "uploaded", **share_upload()}
+        return {"state": "uploaded", **share_upload(current)}
     return {"state": "browser", **share_for_browser()}
 
 
@@ -4863,7 +4885,6 @@ def share_for_browser():
     except (OSError, subprocess.SubprocessError):
         raise SystemExit("The profile could not be put on the clipboard.")
     title = f"Calibration for {public['hardware']['label']} ({public['public']['microphone_kind']})"
-    write_registry_state(share_explained=True)
     return {"id": identifier,
             "url": f"https://github.com/{share.REGISTRY_REPOSITORY}/issues/new?"
                    + urllib.parse.urlencode({"template": "profile.yml", "title": title}),
@@ -6005,8 +6026,11 @@ def status_registry():
             found["share_score"] = share.objective_score(public)
             found["share_band"] = share.score_band(found["share_score"])
             found["share_checked"] = (public["public"].get("verification") or {}).get("verdict")
-            # A check made after sharing makes it a different profile: sharing again replaces the earlier one.
-            found["share_replaces"] = bool(found.get("uploads")) and found["shared_url"] is None
+            # The registry keeps one per machine and kind of microphone, so a new upload
+            # replaces only an earlier one of the same kind.  The kind is in the identifier.
+            kind = identifier[11:].split("-", 1)[0]
+            found["share_replaces"] = found["shared_url"] is None and any(
+                earlier[11:].split("-", 1)[0] == kind for earlier in found.get("uploads") or {})
     except (SystemExit, Exception):
         pass
     return found
@@ -6258,8 +6282,10 @@ def main():
     load.add_argument("--id", required=True)
     pressed = sub.add_parser("share-json", help="what the panel's Share button does")
     pressed.add_argument("--confirmed", action="store_true", help="what it sends has been shown and agreed to")
+    pressed.add_argument("--account", help="the GitHub account that was shown and agreed to")
     sub.add_parser("share-status-json", help="what sharing the playing calibration would send, and how")
-    sub.add_parser("share-upload-json", help="share the playing calibration through the signed-in GitHub tool")
+    upload = sub.add_parser("share-upload-json", help="share the playing calibration through the signed-in GitHub tool")
+    upload.add_argument("--account", required=True, help="the GitHub account you agree to publish it under")
     sub.add_parser("share-browser-json", help="put the profile on the clipboard and name the form to paste it into")
     remember = sub.add_parser("remember-selection-json",
                               help="keep the speaker and microphone picked by hand across restarts")
@@ -6361,11 +6387,11 @@ def dispatch(args, command):
     elif command == "registry-load-json":
         print(json.dumps(registry_load(args.id)))
     elif command == "share-json":
-        print(json.dumps(share_press(args.confirmed)))
+        print(json.dumps(share_press(args.confirmed, args.account)))
     elif command == "share-status-json":
         print(json.dumps(share_status()))
     elif command == "share-upload-json":
-        print(json.dumps(share_upload()))
+        print(json.dumps(share_upload(args.account)))
     elif command == "share-browser-json":
         print(json.dumps(share_for_browser()))
     elif command == "remember-selection-json":

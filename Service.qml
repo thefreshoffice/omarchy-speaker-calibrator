@@ -202,7 +202,17 @@ Item {
     start("registry", ["registry-lookup-json", "--quiet"].concat(refresh ? ["--refresh"] : []))
   }
   function registryLoad(identifier) { start("registryload", ["registry-load-json", "--id", String(identifier)]) }
-  function share(confirmed) { start("share", ["share-json"].concat(confirmed ? ["--confirmed"] : [])) }
+  function share(confirmed) {
+    // Agreeing is to the account that was shown, so it goes along and is held to it.
+    var account = shareStatus ? String(shareStatus.account || "") : ""
+    start("share", ["share-json"].concat(confirmed ? ["--confirmed"] : [],
+                                         confirmed && account !== "" ? ["--account", account] : []))
+  }
+  function declineShare() {
+    if (busy) return
+    shareStatus = null
+    shareNote = ""
+  }
   // Only ever the registry's own pages, whatever a reply says.
   // The two pages this ever opens, each in its whole shape: a submission's
   // issue, and the registry's form with a title made of plain words.
@@ -309,18 +319,20 @@ Item {
   }
   function loudnessCompensation() { start("loudness", ["loudness-toggle"]) }
 
-  // One plain sentence about the last check.
+  // What the check found, the improvement first.  A failed check says so first.
   function verificationSummary(check) {
     if (!check) return ""
     if (check.verdict === "inconclusive")
       return "The check could not measure cleanly, so it says nothing about the calibration."
     var errors = check.target_error_db || {}
     var off = Number((check.model_error_db || {}).rms || 0).toFixed(1)
-    if (check.verdict === "pass")
-      return "Check passed · " + off + " dB from the plan · target error "
-        + Number(errors.before).toFixed(1) + " → " + Number(errors.measured).toFixed(1) + " dB"
-    return "Check " + String(check.verdict) + ": "
-      + ((check.notes && check.notes.length > 0) ? check.notes[0] : "off plan by " + off + " dB.")
+    var before = Number(errors.before), measured = Number(errors.measured)
+    var note = (check.notes && check.notes.length > 0) ? check.notes[0] : "off plan by " + off + " dB."
+    if (check.verdict === "fail" || !(before > 0) || !(measured < before))
+      return check.verdict === "pass" ? "Check passed · " + off + " dB from the plan"
+        : "Check " + String(check.verdict) + ": " + note
+    return Math.round(100 * (before - measured) / before) + "% closer to the target"
+      + (check.verdict === "pass" ? " · check passed" : "\nCheck " + String(check.verdict) + ": " + note)
   }
 
   // Append one chunk if it fits, and stop the run if it does not.  Killing on
@@ -525,8 +537,7 @@ Item {
               ? "Calibrated and playing: " + root.simpleLabel(result)
                 + (root.status.library && root.status.library.length > 0
                    ? " · the one before is in the list" : "")
-                + ((result.microphone || {}).internal === true ? ""
-                   : " · check it to prove it works")
+                + " · now check it to see your score"
               : root.phase === "refine"
                 ? "Refit verified · measured target error "
                   + Number(refinement.verified.before_db).toFixed(2) + " → "

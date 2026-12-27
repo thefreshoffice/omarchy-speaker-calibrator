@@ -33,7 +33,6 @@ Panel {
   readonly property bool canUpgradeBass: !bassProtection && localCalibration
     && !!service.proposal && service.proposal.created_at === service.status.profile.created_at
     && !!(service.proposal.quality || {}).accepted
-  readonly property var measurementEvidence: ((service.status.profile || {}).fit || {}).measurement_evidence || null
   readonly property var bassProtection: ((service.status.profile || {}).fit || {}).bass_protection || null
   property string loudnessMode: "protected"
   property string channelTrimMode: "off"
@@ -417,25 +416,29 @@ Panel {
     ? service.status.verification : null
   readonly property bool localCalibration: !!(service.status.profile && !service.status.profile.imported
     && service.status.enabled && !service.status.vendorTrial)
+  readonly property bool checkFailed: !!(currentCheck && currentCheck.verdict === "fail")
   readonly property bool checked: !!(currentCheck && (currentCheck.verdict === "pass" || currentCheck.verdict === "warning"))
   readonly property var checkScore: currentCheck && currentCheck.verdict !== "inconclusive"
     ? (currentCheck.score !== undefined ? currentCheck.score : (service.status.registry || {}).share_score) : null
 
+  function shareAgreeLabel() {
+    var account = service.shareStatus ? String(service.shareStatus.account || "") : ""
+    return account !== "" ? "I agree  ·  share as @" + account : "I agree  ·  copy it and open the form"
+  }
+  // Which account, that it is public and what goes along; the README has the full list.
   function shareConfirmText() {
-    return "Sharing publishes, under your GitHub account and free for anyone to use: the filters, the "
-      + "measured curves, how the measurement went, and this machine's model as its firmware names it. "
-      + "It does not contain your user name, any path, any device name or serial, or any recording. "
-      + (service.shareStatus !== null && service.shareStatus.one_press === true
-         ? "Press again to upload it."
-         : "The GitHub tool is not signed in here, so pressing again copies the profile and opens a "
-           + "form in your browser to paste it into.")
+    var account = service.shareStatus ? String(service.shareStatus.account || "") : ""
+    return (root.checked ? "" : "Not checked yet. ")
+      + "Public on GitHub " + (account !== "" ? "as @" + account : "under the account your browser is signed in with")
+      + ", with this machine's model and measurements. No recordings or personal files."
   }
   function shareStepDescription() {
     var registry = service.registry || ({})
     var model = String((service.status.hardware || {}).label || "this machine")
-    if (root.currentCheck && root.currentCheck.verdict === "fail")
+    if (root.checkFailed)
       return "This check failed. Improve the calibration before sharing."
-    return (root.checked ? "Publish the checked profile for " : "Publish an unchecked profile for ") + model
+    return (root.checked ? "Publish the checked profile for " + model
+        : "For " + model + "  ·  better to check it first")
       + (registry.share_replaces === true ? "  ·  replaces your earlier upload" : "")
   }
   // A refit is due when the fit's own options differ from what plays.
@@ -731,6 +734,11 @@ Panel {
     var raw = service.proposal.measurement || {}
     var evidence = (service.proposal.fit || {}).measurement_evidence
     if (evidence) {
+      // How much of the range the fit may correct finely, not how good the result is.
+      if (evidence.trusted_percent !== undefined)
+        rows.push({ key: "Fine correction", value: "Measured surely enough on " + root.fmt(evidence.trusted_percent, 0)
+          + "% of the range; broad corrections elsewhere"
+          + (!evidence.bass_complete ? "  ·  bass measured only in part" : "") })
       rows.push({ key: "Level response", value: evidence.linearity === "linear"
         ? "Linear across the level probes" : "Unconfirmed · " + String(evidence.linearity) })
       rows.push({ key: "Processing", value: (raw.microphone_processing_suspended || []).length
@@ -1642,21 +1650,6 @@ Panel {
 
           Text {
             textFormat: Text.PlainText
-            visible: !service.working && !!root.measurementEvidence && !((service.status.profile || {}).imported)
-            width: parent.width
-            text: !root.measurementEvidence ? ""
-              : "Measurement confidence · " + Number(root.measurementEvidence.trusted_percent)
-                + "% of frequency points trusted"
-                + (root.measurementEvidence.internal ? " · built-in mic estimate" : "")
-                + (!root.measurementEvidence.bass_complete ? " · bass uncertain" : "")
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            wrapMode: Text.WordWrap
-          }
-
-          Text {
-            textFormat: Text.PlainText
             visible: !service.working && typeof root.checkScore === "number"
             width: parent.width
             text: "Calibration score  " + Number(root.checkScore) + "/100  ·  " + root.scoreBand(root.checkScore)
@@ -1691,11 +1684,14 @@ Panel {
 
             ActionRow {
               visible: root.localCalibration && !service.status.bypass && !root.checked
+              highlighted: true
               width: parent.width
               icon: "󰄾"
               label: service.busy && service.phase === "verify" ? "Checking…" : "Check this calibration"
               description: root.calibrationMicrophoneConnected() && !root.spatialProfile
-                ? "Measure with the same microphone to see the result and score. Allow about 30 seconds."
+                ? (root.calibrationMicrophone().internal
+                    ? "See how much it improved. About 30 seconds."
+                    : "See how much it improved, with the same microphone. About 30 seconds.")
                 : root.checkDescription()
               enabled: !service.busy && root.canMeasure && root.calibrationMicrophoneConnected()
               onClicked: service.verify()
@@ -1704,30 +1700,28 @@ Panel {
               id: shareStep
               readonly property bool asking: service.shareStatus !== null && service.shareStatus.state === "confirm"
               visible: root.localCalibration && !String((service.registry || {}).shared_url || "")
-              highlighted: true
+              highlighted: root.checked || asking
               width: parent.width
               icon: "󰖟"
               label: service.busy && service.phase === "share" ? "Sharing…"
                 : asking && root.shareFromStep
-                  ? (service.shareStatus.one_press === true ? "Yes, share it" : "Yes, copy it and open the form")
+                  ? root.shareAgreeLabel()
                   : "Share with everyone"
-              description: root.shareStepDescription()
-              enabled: !service.busy
+              description: asking && root.shareFromStep ? root.shareConfirmText() : root.shareStepDescription()
+              enabled: !service.busy && !root.checkFailed
               onClicked: {
                 var confirmed = asking && root.shareFromStep
                 root.shareFromStep = true
                 service.share(confirmed)
               }
             }
-            Text {
-              textFormat: Text.PlainText
+            ActionRow {
               visible: root.shareFromStep && shareStep.visible && shareStep.asking
               width: parent.width
-              text: root.shareConfirmText()
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
+              icon: "󰅖"
+              label: "Do not share"
+              enabled: !service.busy
+              onClicked: service.declineShare()
             }
             Text {
               textFormat: Text.PlainText
@@ -2519,17 +2513,18 @@ Panel {
                 label: service.busy && service.phase === "share" ? "Sharing…"
                   : sharedUrl !== "" ? "Shared with everyone  ·  open its page"
                   : asking && !root.shareFromStep
-                    ? (service.shareStatus.one_press === true ? "Yes, share it" : "Yes, copy it and open the form")
+                    ? root.shareAgreeLabel()
                   : "Share with everyone"
                 readonly property var reg: service.registry || ({})
-                description: sharedUrl !== ""
+                description: asking && !root.shareFromStep && sharedUrl === "" ? root.shareConfirmText()
+                  : sharedUrl !== ""
                   ? "Others with " + String((service.status.hardware || {}).label || "this machine") + " find it in their panel"
                   : (reg.share_score !== null && reg.share_score !== undefined
                       ? "It would rate " + root.scoreBand(reg.share_score) + ", " + Number(reg.share_score) + " of 100"
                         + (reg.share_checked ? "" : "; check the calibration first and it scores higher")
                       : "For everyone with " + String((service.status.hardware || {}).label || "this machine"))
                     + (reg.share_replaces === true ? "  ·  replaces your earlier upload" : "")
-                enabled: !service.busy
+                enabled: !service.busy && (sharedUrl !== "" || !root.checkFailed)
                 onClicked: {
                   if (sharedUrl !== "") { service.openRegistryPage(sharedUrl); return }
                   var confirmed = asking && !root.shareFromStep
@@ -2537,15 +2532,13 @@ Panel {
                   service.share(confirmed)
                 }
               }
-              Text {
-                textFormat: Text.PlainText
+              ActionRow {
                 visible: !root.shareFromStep && service.shareStatus !== null && service.shareStatus.state === "confirm"
                 width: parent.width
-                text: root.shareConfirmText()
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                wrapMode: Text.WordWrap
+                icon: "󰅖"
+                label: "Do not share"
+                enabled: !service.busy
+                onClicked: service.declineShare()
               }
               Text {
                 textFormat: Text.PlainText
@@ -2677,6 +2670,18 @@ Panel {
               }
             }
 
+
+            Text {
+              textFormat: Text.PlainText
+              visible: !!(service.proposal && service.proposal.quality && service.proposal.quality.accepted
+                && (service.proposal.microphone || {}).internal === true)
+              width: parent.width
+              text: "The built-in microphone is all you need. An external one can refine the result further."
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
 
             Column {
               visible: root.issueLines().length > 0
