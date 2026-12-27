@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import contextlib
 import importlib.util
 import json
 import subprocess
@@ -331,6 +332,7 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(speaker_calibrate.restore_microphone_processing(), [])
         self.assertEqual(self.mixer.writes, [])
 
+    @mock.patch.object(speaker_calibrate, "speakers_at_base", new=lambda sinks: contextlib.nullcontext())
     def test_every_measurement_runs_with_the_processing_off_and_says_so(self):
         seen = {}
 
@@ -351,6 +353,7 @@ class SwitchTests(unittest.TestCase):
         self.assertIn("'Microphone Capture DRC switch'", measurement["quality"]["guidance"][-1])
         self.assertEqual(measurement["quality"]["guidance"][0], "Keep still.")
 
+    @mock.patch.object(speaker_calibrate, "speakers_at_base", new=lambda sinks: contextlib.nullcontext())
     def test_a_measurement_that_fails_still_puts_the_processing_back(self):
         with mock.patch.object(speaker_calibrate, "measure_through_sweeps",
                                side_effect=ValueError("Background sound is too loud.")):
@@ -359,6 +362,7 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(self.mixer.state["Microphone Capture DRC switch"], "on")
         self.assertFalse(speaker_calibrate.MIC_PROCESSING_STATE.exists())
 
+    @mock.patch.object(speaker_calibrate, "speakers_at_base", new=lambda sinks: contextlib.nullcontext())
     def test_only_the_measuring_microphone_s_card_is_touched(self):
         # Pull request #13 scanned every card; a USB interface's own
         # compressor is none of a laptop measurement's business.

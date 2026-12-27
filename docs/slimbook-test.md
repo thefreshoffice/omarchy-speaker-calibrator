@@ -53,7 +53,8 @@ omarchy plugin enable thefreshoffice.speaker-calibrator --section right
 ## First run with the built-in mic
 
 1. Unplug headphones and docks. Play a familiar clip through the laptop
-   speakers to confirm both channels work. Set a comfortable moderate volume.
+   speakers to confirm both channels work. Measuring sets its own volume, so
+   the sweeps can be louder than what you were playing. Yours comes back after.
    Pause all playback, close calls and leave the laptop on a stable desk.
 2. Open **Speaker Calibrator**. Select the physical laptop speakers and
    the built-in microphone. Use all channels for a microphone array if

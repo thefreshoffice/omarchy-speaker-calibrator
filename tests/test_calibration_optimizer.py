@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 
+import contextlib
 import os
 import stat
 import subprocess
@@ -1010,6 +1011,7 @@ class RefinementTests(unittest.TestCase):
                 h, create=True, DATA=Path(folder), VERIFICATION=Path(folder)/"verification.json",
                 load_profile=lambda path: original, refine_from_check=lambda persist: trial,
                 load_verification=lambda: self.acoustic(self.error), compare_checks=compare_checks,
+                speakers_at_base=lambda sinks: contextlib.nullcontext(),
                 compare_state=lambda: {"bypass": False}, graph_kind=lambda: "calibrator",
                 running_target=lambda: "alsa_output.test", service_active=lambda: True,
                 sink_volume_db=lambda sink: -9, refuse_playing_speakers=lambda sinks: None,

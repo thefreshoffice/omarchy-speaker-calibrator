@@ -2347,6 +2347,14 @@ def die_with_parent():
         pass
 
 
+# WirePlumber remembers a volume per application and applies it to every new
+# stream, so a pw-play that was once turned up plays each sweep too loud: seen
+# as +4.6 dB, enough to push a check into the limiter.  A measurement plays and
+# records at the level it asks for, whatever is remembered.
+PLAIN_STREAM = ("-P", "{ state.restore-props = false }")
+PLAIN_MONITOR_STREAM = ("-P", "{ stream.capture.sink = true state.restore-props = false }")
+
+
 def stop_recorder(recorder):
     """Stop pw-record and make sure it is gone; a stray one keeps the microphone."""
     if recorder.poll() is None:
@@ -2363,7 +2371,7 @@ def record_while_playing(
 ):
     """Record the microphone while a program plays on the selected sink."""
     command = [
-        "pw-record", f"--target={mic_name}", f"--rate={RATE}",
+        "pw-record", *PLAIN_STREAM, f"--target={mic_name}", f"--rate={RATE}",
         f"--channels={channels}", "--format=s16"]
     if mic_name == ASAHI_RAW_MICROPHONES:
         # PipeWire otherwise chooses FL,FR,LFE for a three-channel recording.
@@ -2384,7 +2392,7 @@ def record_while_playing(
         for sink in sinks:
             if sink.get("name") == (level_sink or sink_name):
                 refuse_headphone_port(sink)
-        run(["pw-play", f"--target={sink_name}", str(program)])
+        run(["pw-play", *PLAIN_STREAM, f"--target={sink_name}", str(program)])
         time.sleep(tail_seconds)
     finally:
         stop_recorder(recorder)
@@ -2585,7 +2593,8 @@ def microphone_linearity(sink_name, mic_name, channel, bypass=False):
 
     def measure():
         try:
-            search = find_measurement_level(sink_name, mic_name, channel, channels)
+            with speakers_at_base([sink_name]):
+                search = find_measurement_level(sink_name, mic_name, channel, channels)
         except ValueError as error:
             return {"error": str(error)}
         warnings, guidance = level_search_advice(search)
@@ -2703,7 +2712,6 @@ class MicrophoneGain:
         self.lowered_db = 0
         self.reasons = []
         self._recorded = False
-        self.raised_db = 0.0
 
     def _remember(self, values):
         if not values or not SINK_NAME_PATTERN.fullmatch(str(self.mic_name)):
@@ -2714,29 +2722,22 @@ class MicrophoneGain:
         self._recorded = True
         return True
 
-    def raise_for_probe(self, peak):
-        """One bounded increase, preserving channel balance and stopping at 100%."""
-        if self._recorded or peak >= MIC_GAIN_GOOD_PEAK_DBFS:
-            return False
+    def start_from_base(self):
+        """Start every measurement at 0 dB, whatever the input was left at.
+
+        The search then lowers it as far as this microphone needs, so the
+        result does not depend on where the last run or the user left it.
+        """
         values = source_volume_values(self.mic_name)
-        if not values or max(values) >= 65536:
-            return False
-        # PulseAudio volume is cubic. Aim for -12 dBFS with room for resonances.
-        step = min(MIC_GAIN_STEP_DB, -12.0 - peak)
-        scale = min(65536 / max(values), 10 ** (step / 60))
-        raised = [round(value * scale) for value in values]
-        if raised == values or not self._remember(values):
-            return False
-        result = run(["pactl", "set-source-volume", self.mic_name, *map(str, raised)],
-                     check=False, capture=True)
-        if result.returncode:
-            return False
+        if not values or all(value == BASE_VOLUME for value in values):
+            return
+        if not self._remember(values):
+            return
+        run(["pactl", "set-source-volume", self.mic_name, *(str(BASE_VOLUME) for _ in values)],
+            check=False, capture=True)
         time.sleep(0.4)
-        actual = source_volume_values(self.mic_name)
-        if not actual or max(actual) > 65536:
-            raise ValueError("Could not confirm the microphone input level. Check the input and retry.")
-        self.raised_db = round(60 * math.log10(max(actual) / max(values)), 2)
-        return True
+        if source_volume_values(self.mic_name) != [BASE_VOLUME] * len(values):
+            raise ValueError("Could not set the microphone to its base level. Check the input and retry.")
 
     def lower(self, reason):
         """Take the input level down one step; False when it cannot or should not."""
@@ -2764,9 +2765,162 @@ class MicrophoneGain:
 def microphone_gain_managed(mic_name):
     gain = MicrophoneGain(mic_name)
     try:
+        gain.start_from_base()
         yield gain
     finally:
         gain.restore()
+
+
+# PulseAudio's 100 percent: 0 dB, no gain and no attenuation in software.
+BASE_VOLUME = 65536
+SPEAKER_VOLUME_STATE = DATA / "speaker-volume-restore.json"
+
+
+def sink_volume_values(items, name):
+    """The sink's per-channel volume as raw integers, or None."""
+    item = next((item for item in items if item.get("name") == name), None)
+    volume = (item or {}).get("volume")
+    values = [entry.get("value") for entry in volume.values() if isinstance(entry, dict)] \
+        if isinstance(volume, dict) else []
+    return values if _raw_volumes(values) else None
+
+
+def _raw_volumes(values):
+    return bool(isinstance(values, list) and values and all(
+        isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 262144 for value in values))
+
+
+def set_sink_volume(name, values):
+    return run(["pactl", "set-sink-volume", name, *map(str, values)],
+               check=False, capture=True).returncode == 0
+
+
+def restore_speaker_volume(*, own=False):
+    """Put the speaker volumes back after a measurement, or after one that was killed."""
+    try:
+        state = json.loads(read_text_bounded(SPEAKER_VOLUME_STATE, 4096, missing_ok=True) or "null")
+    except (OSError, ValueError, RecursionError):
+        state = None
+    if not isinstance(state, dict) or (not own and process_is_alive(state.get("pid"))):
+        return False
+    done = True
+    try:
+        sinks = pactl_json("sinks")
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        sinks = []
+    saved = state.get("sinks")
+    for name, values in (saved.items() if isinstance(saved, dict) else ()):
+        if not SINK_NAME_PATTERN.fullmatch(name) or not _raw_volumes(values):
+            continue
+        current = sink_volume_values(sinks, name)
+        # Turned by hand in the meantime: that choice is newer than the record.
+        if current is not None and any(value != BASE_VOLUME for value in current):
+            continue
+        done = set_sink_volume(name, values) and done
+    with contextlib.suppress(OSError):
+        SPEAKER_VOLUME_STATE.unlink()
+    return done
+
+
+@contextlib.contextmanager
+def speakers_at_base(sink_names):
+    """Measure at 0 dB with the channels level, then give the user's volume back.
+
+    A result measured at whatever the volume happened to be cannot be compared
+    with the next one, nor with another machine's.  A muted output, or one at
+    zero, is refused rather than opened up: that silence was asked for.
+    """
+    names = list(dict.fromkeys(name for name in sink_names if name))
+    try:
+        sinks = pactl_json("sinks")
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        sinks = []
+    changed = {}
+    for name in names:
+        item = next((item for item in sinks if item.get("name") == name), None)
+        reason = silenced_reason(item)
+        if reason:
+            raise DeviceSilenced(
+                f"{short_label(label(item))} {reason} in the sound settings, so nothing "
+                "was played. Unmute it or raise its volume, then measure again.")
+        values = sink_volume_values(sinks, checked_sink_name(name))
+        if values is None:
+            raise ValueError("Cannot read the speaker volume, so nothing was played. Check the output and retry.")
+        if any(value != BASE_VOLUME for value in values):
+            changed[name] = values
+
+    def at_base():
+        now = pactl_json("sinks")
+        return all(set(sink_volume_values(now, name) or [0]) == {BASE_VOLUME} for name in names)
+
+    try:
+        if changed:
+            secure_directory(DATA)
+            write_atomic(SPEAKER_VOLUME_STATE, json.dumps({"pid": os.getpid(), "sinks": changed}) + "\n")
+            measurement_progress("Setting the speakers to their base volume…")
+            for name, values in changed.items():
+                set_sink_volume(name, [BASE_VOLUME] * len(values))
+            time.sleep(0.3)
+            if not at_base():
+                raise ValueError("Could not set the speakers to their base volume. Check the output and retry.")
+        yield
+        if not at_base():
+            raise ValueError("The speaker volume changed during the measurement. Leave it alone and measure again.")
+    finally:
+        if changed:
+            restore_speaker_volume(own=True)
+
+
+PLAYBACK_TOLERANCE_DB = 1.0
+
+
+@contextlib.contextmanager
+def playback_level_checked(sink_name, level_dbfs):
+    """Test the volume with the probe itself: what arrives must be what was asked for.
+
+    Reads the output's own monitor while the probe plays.  An application
+    volume, a boost or another sound shows up here, before the long sweeps.
+    When the monitor cannot be read, or a smart filter sits in front of the
+    speakers and shapes the sound on purpose, there is nothing to compare.
+    """
+    recording = DATA / "playback-level-check.wav"
+    try:
+        sinks = pactl_json("sinks")
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        sinks = []
+    item = next((item for item in sinks if item.get("name") == sink_name), None)
+    if item is None or channel_count(item) != 2 or str(item.get("index")) in linked_smart_filters(sinks):
+        yield
+        return
+    try:
+        monitor = subprocess.Popen([
+            "pw-record", *PLAIN_MONITOR_STREAM, f"--target={checked_sink_name(sink_name)}",
+            f"--rate={RATE}", "--channels=2", "--format=s16", str(recording)],
+            preexec_fn=die_with_parent, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        yield
+        return
+    try:
+        try:
+            yield
+        finally:
+            stop_recorder(monitor)
+        try:
+            peak = float(np.max(np.abs(read_pcm16_wave_channels(recording, RATE))))
+        except (OSError, ValueError, EOFError):
+            return
+    finally:
+        with contextlib.suppress(OSError):
+            recording.unlink()
+    if peak <= 1e-4:
+        return
+    difference = 20.0 * math.log10(peak) - level_dbfs
+    if abs(difference) > PLAYBACK_TOLERANCE_DB:
+        raise ValueError(
+            f"The test sound reached the speakers {abs(difference):.1f} dB too "
+            f"{'loud' if difference > 0 else 'quiet'}, so nothing was measured. "
+            "Close other audio apps and measure again.")
 
 
 def hot_microphone_reason(search, default_level):
@@ -2809,7 +2963,7 @@ def speakers_output_levels(sink_name):
     recording = DATA / "speaker-output-check.wav"
     try:
         recorder = subprocess.Popen([
-            "pw-record", f"--target={checked_sink_name(sink_name)}", "-P", "stream.capture.sink=true",
+            "pw-record", *PLAIN_MONITOR_STREAM, f"--target={checked_sink_name(sink_name)}",
             f"--rate={RATE}", "--channels=2", "--format=s16", str(recording)],
             preexec_fn=die_with_parent, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2877,10 +3031,11 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
         spec = SweepSpec(level_dbfs=level_dbfs, **LEVEL_PROBE_SPEC)
         program, _ = build_measurement_signal(spec)
         write_pcm16_wave(probe_program, program, RATE)
-        record_while_playing(
-            sink_name, mic_name, channels, probe_program, probe_recording,
-            LEVEL_PROBE_LEAD_SECONDS, LEVEL_PROBE_TAIL_SECONDS, level_sink=level_sink,
-        )
+        with playback_level_checked(sink_name, level_dbfs):
+            record_while_playing(
+                sink_name, mic_name, channels, probe_program, probe_recording,
+                LEVEL_PROBE_LEAD_SECONDS, LEVEL_PROBE_TAIL_SECONDS, level_sink=level_sink,
+            )
         captures = read_pcm16_wave_channels(probe_recording, RATE)
         if channel != "all":
             if channel < 0 or channel >= captures.shape[1]:
@@ -2906,24 +3061,14 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
         return found
 
     search = run_search()
-    # Only raise a clearly audible, unclipped signal. Never amplify silence,
-    # a noisy room, or a search whose ceiling was reduced after clipping.
-    if gain is not None and search["status"] == "limited-by-maximum-level":
-        attempts = search["attempts"]
-        last = attempts[-1]
-        if (last.get("prominence_db", 0) >= MIC_GAIN_MINIMUM_PROMINENCE_DB
-                and not any(item.get("clipped_samples") for item in attempts)
-                and gain.raise_for_probe(last["peak_dbfs"])):
-            measurement_progress("Rechecking the microphone after adjusting its input level…")
-            search = run_search()
     first = search
     while gain is not None:
         reason = hot_microphone_reason(search, default_level)
         if reason is None or not gain.lower(reason):
             break
         search = run_search()
-    if gain is not None and (gain.raised_db or gain.lowered_db):
-        search["microphone_gain_db"] = gain.raised_db - gain.lowered_db
+    if gain is not None and gain.lowered_db:
+        search["microphone_gain_db"] = -gain.lowered_db
         search["microphone_gain_reasons"] = list(gain.reasons)
         best = max((float(item.get("prominence_db", 0.0)) for item in search.get("attempts") or [{}]),
                    default=0.0)
@@ -2931,7 +3076,7 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
                 and best < MIC_GAIN_MINIMUM_PROMINENCE_DB):
             # Turning the microphone down quietens any room on paper.  If the
             # probe still barely stands out, it was the room after all.
-            search = dict(first, microphone_gain_db=gain.raised_db - gain.lowered_db)
+            search = dict(first, microphone_gain_db=-gain.lowered_db)
     if search["status"] in LEVEL_SEARCH_ABORT_STATUSES:
         warnings, guidance = level_search_advice(search)
         playing = playing_applications()
@@ -2969,7 +3114,8 @@ def capture_measurement(sink_name, mic_name, *args, **kwargs):
     first switch is touched, after a run that was killed.  A microphone with no
     such switch is measured as before, with the linearity check as the net.
     """
-    with microphone_processing_bypassed(mic_name) as suspended:
+    with speakers_at_base([kwargs.get("level_sink"), sink_name]), \
+            microphone_processing_bypassed(mic_name) as suspended:
         measurement = measure_through_sweeps(sink_name, mic_name, *args, **kwargs)
     return note_suspended_processing(measurement, suspended)
 
@@ -3104,9 +3250,6 @@ def attach_level_search(measurement, level_search):
     measurement["level_search"] = level_search
     warnings, guidance = level_search_advice(level_search)
     lowered = -(level_search.get("microphone_gain_db") or 0)
-    if lowered < 0:
-        guidance = list(guidance) + [
-            f"Microphone input raised by {-lowered:g} dB for this measurement, then restored."]
     if lowered > 0:
         attempts = level_search.get("attempts") or [{}]
         # The input level comes down in whole steps, so the loudest sweep can
@@ -3522,7 +3665,7 @@ def measure_position(sink, mic, channel, voicing, mic_cal_file, loudness, bass, 
     load_dsp()
     path = DATA / "positions.json"
     settings = [sink["name"], mic["name"], channel, voicing, mic_cal_file, loudness, bass,
-                channel_trim, sink_volume_db(sink["name"])]
+                channel_trim]
     if position == "center":
         if token:
             raise SystemExit("Start a new center measurement without a session token.")
@@ -3530,15 +3673,13 @@ def measure_position(sink, mic, channel, voicing, mic_cal_file, loudness, bass, 
     else:
         state = position_session(token)
         if state["settings"] != settings or len(state["measurements"]) != POSITIONS.index(position):
-            raise SystemExit("Keep the same devices, volume and settings. Measure center, left, then right.")
+            raise SystemExit("Keep the same devices and settings. Measure center, left, then right.")
         if state["measurements"][0]["microphone_calibration"] != parse_mic_calibration(mic_cal_file):
             raise SystemExit("The microphone calibration changed. Start again at the center.")
 
     with tempfile.TemporaryDirectory(dir=DATA) as folder, correction_silenced() as silenced:
         measurement = capture_measurement(sink["name"], mic["name"], channel, mic_cal_file,
                                           recording=Path(folder) / "position.wav")
-    if sink_volume_db(sink["name"]) != settings[-1]:
-        raise SystemExit("Speaker volume changed during the sweep. Restore it and retry this position.")
     if not measurement["quality"]["accepted"]:
         raise SystemExit("Retry the " + position + " position. " + " ".join(measurement["quality"]["failures"]))
     measurement["measured_through"] = {
@@ -3977,6 +4118,25 @@ def verified_refinement():
     if candidate.get("unchanged"):
         return candidate
     original = load_profile(PROFILE)
+    with speakers_at_base([listening_sink(original), VIRTUAL_SINK]):
+        comparison, trial = audition(original, candidate)
+    if not comparison or not comparison["improved"]:
+        message = "Kept your calibration. The new check did not confirm an improvement."
+        if comparison:
+            message += (f" Target error {comparison['before_db']:.2f} → "
+                        f"{comparison['measured_db']:.2f} dB.")
+        return {"unchanged": True, "installed": False, "message": message,
+                "comparison": comparison}
+    candidate["measurement"]["refinement"]["verified"] = comparison
+    save_proposal(candidate)
+    install_now(candidate)
+    write_atomic(VERIFICATION, json.dumps(trial, indent=2) + "\n")
+    (DATA / "pending-comparison.json").unlink(missing_ok=True)
+    return candidate
+
+
+def audition(original, candidate):
+    """Check the candidate's filters in the running graph, then put the old ones back."""
     previous = load_verification()
     if (not comparable_profiles(original, candidate) or not previous or previous["stale"]
             or compare_state()["bypass"] or graph_kind() != "calibrator" or not service_active()
@@ -3984,7 +4144,7 @@ def verified_refinement():
         raise SystemExit("Switch on the checked calibration and use the same speaker and microphone.")
     volume = sink_volume_db(listening_sink(original))
     if previous.get("speaker_volume_db") is None or abs(previous["speaker_volume_db"] - volume) > 0.5:
-        raise SystemExit("Speaker volume changed since the last check. Check again at this volume.")
+        raise SystemExit("The last check was made at another volume. Check this calibration again first.")
     refuse_playing_speakers([original["speaker"]["name"]])
     # The check measures linear filters only. Keep both sound effects off throughout.
     controls = graph_controls(candidate["fit"], sink_volume_db=volume)
@@ -4001,20 +4161,7 @@ def verified_refinement():
     finally:
         if tuning_node_id() != node or not apply_controls_live(saved):
             activate_profile(original)
-    comparison = compare_checks(previous, trial)
-    if not comparison or not comparison["improved"]:
-        message = "Kept your calibration. The new check did not confirm an improvement."
-        if comparison:
-            message += (f" Target error {comparison['before_db']:.2f} → "
-                        f"{comparison['measured_db']:.2f} dB.")
-        return {"unchanged": True, "installed": False, "message": message,
-                "comparison": comparison}
-    candidate["measurement"]["refinement"]["verified"] = comparison
-    save_proposal(candidate)
-    install_now(candidate)
-    write_atomic(VERIFICATION, json.dumps(trial, indent=2) + "\n")
-    (DATA / "pending-comparison.json").unlink(missing_ok=True)
-    return candidate
+    return compare_checks(previous, trial), trial
 
 
 def verify_calibration():
@@ -4024,7 +4171,34 @@ def verify_calibration():
     return finish_check(profile, measure_check(profile))
 
 
+@contextlib.contextmanager
+def shelf_at_volume(fit, volume_db):
+    """Set the bass shelf for the volume being measured at, as the tracker would.
+
+    The tracker waits for the state lock while a check runs.  Yields the
+    fraction of the shelf that is audible, or None without a moving shelf.
+    """
+    wanted = dynamic_bass_controls(fit, volume_db)
+    if not wanted:
+        yield None
+        return
+    node = tuning_node_id()
+    live = live_controls(node) if node is not None else {}
+    if not wanted.keys() <= live.keys() or not apply_controls_live(wanted):
+        raise SystemExit("Cannot set the bass for the check. Try the check again.")
+    try:
+        yield wanted["bs_l:Gain"] / fit["bass_shelf"]["gain_db"]
+    finally:
+        apply_controls_live({name: live[name] for name in wanted})
+
+
 def measure_check(profile):
+    """Check the calibration from the same base volume as every measurement."""
+    with speakers_at_base([listening_sink(profile), VIRTUAL_SINK]):
+        return _measure_check(profile)
+
+
+def _measure_check(profile):
     """Measure through the corrected output and compare it with the fit.
 
     Always with the microphone the calibration was made with, on the same
@@ -4064,7 +4238,8 @@ def measure_check(profile):
         if gain is None or gain != live.get("bs_r:Gain"):
             raise SystemExit("Cannot read the current bass setting. Try the check again.")
         shelf_fraction = min(1.0, max(0.0, gain / profile["fit"]["bass_shelf"]["gain_db"]))
-    with added_sound_silenced() as muted:
+    with shelf_at_volume(profile["fit"], volume) as at_volume, added_sound_silenced() as muted:
+        shelf_fraction = at_volume if at_volume is not None else shelf_fraction
         node_before = tuning_node_id()
         measurement = capture_measurement(
             VIRTUAL_SINK, mic["name"], channel, calibration_file,
@@ -4123,9 +4298,6 @@ def measure_check(profile):
             "The check itself did not measure cleanly, so it says nothing about the "
             "calibration."
         ] + list(quality["failures"])
-    if abs(sink_volume_db(listening_sink(profile)) - volume) > 0.5:
-        report["verdict"] = "inconclusive"
-        report["notes"] = ["Speaker volume changed during the check. Keep it fixed and retry."]
     if report["verdict"] != "inconclusive":
         report["score"] = share.local_score(profile, report)
     return report
@@ -6062,6 +6234,9 @@ def main():
         # A measurement was killed before it could put the microphone's input
         # level back.
         restore_microphone_volume()
+    if SPEAKER_VOLUME_STATE.exists():
+        # And the same for the speakers' volume.
+        restore_speaker_volume()
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command")
     for name in ("wizard", "status", "status-json", "status-cache-json",

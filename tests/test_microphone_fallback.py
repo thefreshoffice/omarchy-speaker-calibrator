@@ -103,11 +103,8 @@ class PositionSessionTests(unittest.TestCase):
             self.measure("right", token)
         with self.assertRaises(SystemExit):
             self.measure("left", "old-session")
-        self.volume.return_value = -6
-        with self.assertRaises(SystemExit):
-            self.measure("left", token)
         self.assertEqual(self.capture.call_count, 1)
-        self.volume.return_value = -9
+        self.volume.return_value = -6            # measured at base volume, so the user's may move
         self.reading["quality"] = {"accepted": False, "failures": ["too noisy"]}
         with self.assertRaisesRegex(SystemExit, "too noisy"):
             self.measure("left", token)

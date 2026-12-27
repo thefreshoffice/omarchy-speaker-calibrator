@@ -142,6 +142,123 @@ def search(status, selected=-24.0, attempts=None):
                                       "clipped_samples": 0, "background_rms_dbfs": -48.0}]}
 
 
+class SpeakerBaseTests(unittest.TestCase):
+    """Every measurement starts from the same volume and gives the user's back."""
+
+    def setUp(self):
+        self.volumes = {SINK: [58982, 40000], "omarchy_speaker_tuning": [65536, 65536]}
+        self.muted = False
+        self.obeys = True
+        data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.multiple(
+            speaker_calibrate, DATA=data, SPEAKER_VOLUME_STATE=data / "speaker-volume-restore.json",
+            pactl_json=self.sinks, run=self.run_command))
+        self.enterContext(mock.patch.object(speaker_calibrate.time, "sleep"))
+        self.state = speaker_calibrate.SPEAKER_VOLUME_STATE
+
+    def sinks(self, kind):
+        return [{"name": name, "mute": self.muted, "volume": {str(i): {"value": v} for i, v in enumerate(values)}}
+                for name, values in self.volumes.items()]
+
+    def run_command(self, args, **options):
+        if args[:2] == ["pactl", "set-sink-volume"] and self.obeys:
+            self.volumes[args[2]] = [int(value) for value in args[3:]]
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    def base(self):
+        return speaker_calibrate.speakers_at_base([SINK, "omarchy_speaker_tuning"])
+
+    def test_base_level_and_balance_during_the_users_own_afterwards(self):
+        with self.base():
+            self.assertEqual(self.volumes[SINK], [65536, 65536])
+            with self.base():                                    # a check wraps its own measurement
+                pass
+            self.assertEqual(self.volumes[SINK], [65536, 65536])
+            self.assertEqual(json.loads(self.state.read_text())["sinks"], {SINK: [58982, 40000]})
+        self.assertEqual(self.volumes[SINK], [58982, 40000])
+        self.assertFalse(self.state.exists())
+
+    def test_a_failed_measurement_gives_the_volume_back(self):
+        with self.assertRaisesRegex(ValueError, "too loud"):
+            with self.base():
+                raise ValueError("Background sound is too loud.")
+        self.assertEqual(self.volumes[SINK], [58982, 40000])
+
+    def test_mute_and_zero_are_never_opened_up(self):
+        for muted, values in ((True, [58982, 58982]), (False, [0, 0])):
+            self.muted, self.volumes[SINK] = muted, list(values)
+            with self.assertRaises(speaker_calibrate.DeviceSilenced):
+                with self.base():
+                    self.fail("measured a silenced output")
+            self.assertEqual(self.volumes[SINK], values)
+
+    def test_a_volume_that_cannot_be_set_stops_before_a_sound(self):
+        self.obeys = False
+        with self.assertRaisesRegex(ValueError, "base volume"):
+            with self.base():
+                self.fail("measured at an unknown volume")
+
+    def test_turning_the_volume_during_a_measurement_voids_it_and_is_respected(self):
+        with self.assertRaisesRegex(ValueError, "changed during"):
+            with self.base():
+                self.volumes[SINK] = [20000, 20000]
+        self.assertEqual(self.volumes[SINK], [20000, 20000])
+
+    def test_a_killed_run_is_repaired_and_a_strange_record_is_not_trusted(self):
+        self.volumes[SINK] = [65536, 65536]
+        for sinks, after in (({SINK: ["-rf"]}, 65536), ({"-rf": [1]}, 65536), ({SINK: [10 ** 9]}, 65536),
+                             ({SINK: [30000, 30000]}, 30000)):
+            self.state.write_text(json.dumps({"pid": 2 ** 22 + 4321, "sinks": sinks}))
+            self.state.chmod(0o600)
+            speaker_calibrate.restore_speaker_volume()
+            self.assertEqual(self.volumes[SINK], [after, after])
+            self.assertFalse(self.state.exists())
+
+
+class PlaybackLevelTests(unittest.TestCase):
+    """The probe tests the volume: what arrives must be what was asked for."""
+
+    def probe(self, arrives_db, filters=None, asked=-20.0):
+        import numpy as np
+        with (tempfile.TemporaryDirectory() as folder,
+              mock.patch.multiple(
+                  speaker_calibrate, create=True, np=np, DATA=Path(folder),
+                  pactl_json=lambda kind: [{"name": SINK, "index": 4, "sample_specification": "s32le 2ch 48000Hz"}],
+                  channel_count=lambda item: 2, linked_smart_filters=lambda sinks: filters or {},
+                  stop_recorder=lambda recorder: None,
+                  read_pcm16_wave_channels=lambda path, rate: np.array([[0.0, 10 ** (arrives_db / 20)]])),
+              mock.patch.object(speaker_calibrate.subprocess, "Popen") as recorder):
+            with speaker_calibrate.playback_level_checked(SINK, asked):
+                pass
+            return recorder
+
+    def test_the_level_asked_for_passes(self):
+        recorder = self.probe(-20.2)
+        self.assertIn("state.restore-props = false", " ".join(recorder.call_args.args[0]))
+
+    def test_a_remembered_application_volume_is_caught(self):
+        # pw-play had been left at 120 percent on a Slimbook: +4.64 dB.
+        with self.assertRaisesRegex(ValueError, "4.6 dB too loud"):
+            self.probe(-15.36)
+        with self.assertRaisesRegex(ValueError, "6.0 dB too quiet"):
+            self.probe(-26.0)
+
+    def test_nothing_to_compare_does_not_block(self):
+        self.probe(-200.0)
+        self.assertFalse(self.probe(-10.0, filters={"4": "Speaker EQ"}).called)
+
+    def test_sweeps_ignore_remembered_application_volumes(self):
+        played = []
+        with (mock.patch.object(speaker_calibrate, "run", side_effect=lambda args, **k: played.append(args)),
+              mock.patch.object(speaker_calibrate, "pactl_json", return_value=[]),
+              mock.patch.object(speaker_calibrate, "stop_recorder"),
+              mock.patch.object(speaker_calibrate.time, "sleep"),
+              mock.patch.object(speaker_calibrate.subprocess, "Popen") as recorder):
+            speaker_calibrate.record_while_playing(SINK, MIC, 1, "sweep.wav", "out.wav", 0, 0)
+        for command in (played[0], recorder.call_args.args[0]):
+            self.assertIn("state.restore-props = false", " ".join(command))
+
+
 class HotMicrophoneTests(unittest.TestCase):
     def test_what_points_at_too_much_gain(self):
         reason = speaker_calibrate.hot_microphone_reason
@@ -185,29 +302,20 @@ class LevelSearchWithGainTests(GainTestCase):
         return search("limited-by-maximum-level", -6.0, [
             {"level_dbfs": -6.0, "peak_dbfs": -29.1, "prominence_db": 20, "clipped_samples": 0}])
 
-    def test_weak_signal_is_reprobed_below_unity_then_restored(self):
-        self.pipewire.values = [56000, 42000]
-        result, during = self.find([self.weak(), search("converged", -10)])
-        self.assertEqual(during, [65536, 49152])
-        self.assertEqual(self.pipewire.values, [56000, 42000])
-        self.assertGreater(result["microphone_gain_db"], 0)
-        self.assertEqual(result["status"], "converged")
+    def test_every_search_starts_with_the_microphone_at_its_base_level(self):
+        for before in ([56000, 42000], [13000, 13000], [90000, 90000], [65536, 65536]):
+            self.pipewire.values = list(before)
+            result, during = self.find([self.weak()])
+            self.assertEqual(during, [65536, 65536])
+            self.assertNotIn("microphone_gain_db", result)
+            self.assertEqual(self.pipewire.values, before)       # and back afterwards
+            self.assertFalse(speaker_calibrate.MIC_GAIN_STATE.exists())
 
-    def test_raise_is_bounded_and_failure_restores_both_channels(self):
+    def test_a_failure_from_base_restores_both_channels(self):
         self.pipewire.values = [23000, 20000]
         with self.assertRaises(speaker_calibrate.NoSignal):
-            self.find([self.weak(), search("no-signal")])
-        self.assertEqual(int(self.pipewire.calls[0][3]), round(23000 * 10 ** (12/60)))
+            self.find([search("no-signal")])
         self.assertEqual(self.pipewire.values, [23000, 20000])
-
-    def test_no_boost_above_unity_or_on_noise_or_clipping(self):
-        for volume, patch in [(65536, {}), (30000, {"prominence_db": 7}),
-                              (30000, {"clipped_samples": 1})]:
-            self.pipewire.values = [volume, volume]
-            weak = self.weak()
-            weak["attempts"][0].update(patch)
-            self.find([weak])
-        self.assertEqual(self.pipewire.calls, [])
 
     def test_weak_compressed_probe_stops_before_full_sweeps(self):
         weak = dict(self.weak(), linearity={"verdict": "compressed"})

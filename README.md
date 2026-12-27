@@ -177,7 +177,7 @@ box. It is on by default; the switch turns it off.
 
 **One position is the default.** With an external mic, turn on **Measure
 three positions** for a single calibration. Start at ear height in the center
-of your listening position. Keep the laptop, speaker volume and microphone
+of your listening position. Keep the laptop and microphone
 orientation fixed. Move the mic 15–20 cm left of center, then 15–20 cm right
 of center. Press the button at each position when ready. Each takes about
 30 seconds and has its own level check. You can retry a failed step or cancel
@@ -220,11 +220,18 @@ checks the active port before each probe and sweep playback. If it reports
 headphones, unplug them and start again. Keep them unplugged while measuring,
 as switching ports cannot stop a sweep already playing.
 
-Before measuring or checking, the panel shows the microphone peak during
-short probes. An unclipped, clearly audible probe below −18 dBFS at the
-sweep limit can trigger one input increase of up to 12 dB, capped at 100%
-of the microphone volume. The plugin repeats the level search after the
-change. The speaker volume and sweep ceilings stay fixed. A compressed
+**Every measurement starts from the same point**, a recalibration and a check
+as much as the first run. The speakers go to 0 dB (100%) with left and right
+equal, the microphone to 0 dB, and the volume the system remembers for the
+playback tool is ignored. A calibration also flattens the running filter. A
+muted output, or one at zero, is refused instead of opened up. Your own
+volumes come back when the measurement ends, pass or fail, and after a run
+that was killed.
+
+**Then the volume is tested.** Short probes set the sweep level, starting
+quietly, while the plugin reads the output itself: a probe that arrives more
+than 1 dB louder or quieter than it was asked to stops the measurement
+before the full sweeps. The panel shows the microphone peak. A compressed
 or expanded response at any input level triggers a confirmation where
 possible. Two probes 6 dB apart stay within the tested range. If the
 response still looks nonlinear, the plugin stops before the full sweeps. Check mic placement
@@ -653,6 +660,7 @@ created outside it and stay behind:
 | `~/.config/pipewire/omarchy-speaker-trial.conf.d/90-trial.conf` | the trial's filters, same lifetime |
 | `~/.local/share/omarchy-speaker-calibrator/` | profiles, checks, and the recorded sweeps; also `registry.json` (your answer about looking online, links to what you shared and which calibration each came from) and `registry-cache.json` (the last list for your model) |
 | `~/.local/share/omarchy-speaker-calibrator/microphone-processing-restore.json` | exists only during a measurement: which microphone switches to put back |
+| `~/.local/share/omarchy-speaker-calibrator/speaker-volume-restore.json` | exists only during a measurement: the speaker volume to put back |
 | `~/.local/share/omarchy-speaker-calibrator/microphone-volume-restore.json` | exists only during a measurement that changed the microphone's input level: what to put back |
 | `~/Downloads/*.speaker-calibration.json` | calibrations you exported, or that someone gave you |
 | `~/Downloads/omarchy-tuning-*/` | vendor tunings you exported |
