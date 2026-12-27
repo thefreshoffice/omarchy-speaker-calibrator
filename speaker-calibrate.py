@@ -2647,6 +2647,7 @@ class NoSignal(ValueError):
 # source volume onto the codec's boost and capture controls where it has them.
 MIC_GAIN_STEP_DB = 12
 MIC_GAIN_STEPS = 3
+MIC_GAIN_RAISE_MINIMUM_DB = 3
 MIC_GAIN_STATE = DATA / "microphone-volume-restore.json"
 HOT_MICROPHONE_STATUSES = ("background-too-loud", "clipping-at-minimum-level", "limited-by-minimum-level")
 # Lowered for a loud background, the room still has to prove it was the
@@ -2673,6 +2674,27 @@ def source_volume_values(mic_name):
                           for value in values):
             return values
     return None
+
+
+def source_base_volume(mic_name):
+    """The source volume at which its hardware adds no gain, as a raw integer.
+
+    PipeWire calls the top of a microphone's range 100% and 0 dB, whatever
+    amplification that is: +16 dB on one USB microphone, +42 dB on a laptop's
+    own.  Its base volume is where the hardware itself stands at 0 dB, which
+    is the same starting point on every machine.  Without one, 100% is all
+    there is.
+    """
+    try:
+        sources = pactl_json("sources")
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        return BASE_VOLUME
+    for item in sources:
+        base = item.get("base_volume") if item.get("name") == mic_name else None
+        value = base.get("value") if isinstance(base, dict) else None
+        if isinstance(value, int) and not isinstance(value, bool) and 0 < value < BASE_VOLUME:
+            return value
+    return BASE_VOLUME
 
 
 def restore_microphone_volume(*, own=False):
@@ -2710,6 +2732,10 @@ class MicrophoneGain:
     def __init__(self, mic_name):
         self.mic_name = mic_name
         self.lowered_db = 0
+        self.raised_db = 0
+        self.headroom_db = 0
+        self._base = BASE_VOLUME
+        self._channels = 0
         self.reasons = []
         self._recorded = False
 
@@ -2722,22 +2748,47 @@ class MicrophoneGain:
         self._recorded = True
         return True
 
-    def start_from_base(self):
-        """Start every measurement at 0 dB, whatever the input was left at.
+    @property
+    def gain_db(self):
+        """What the input adds to its hardware's own 0 dB."""
+        return self.raised_db - self.lowered_db
 
-        The search then lowers it as far as this microphone needs, so the
-        result does not depend on where the last run or the user left it.
+    def start_from_base(self):
+        """Start every measurement with the hardware at 0 dB, whatever the input was left at.
+
+        The gain is then set for this microphone, so the result does not
+        depend on where the last run or the user left it.
         """
         values = source_volume_values(self.mic_name)
-        if not values or all(value == BASE_VOLUME for value in values):
+        if not values:
+            return
+        self._base = source_base_volume(self.mic_name)
+        self._channels = len(values)
+        self.headroom_db = int(60.0 * math.log10(BASE_VOLUME / self._base) + 0.01)
+        if all(value == self._base for value in values):
             return
         if not self._remember(values):
             return
-        run(["pactl", "set-source-volume", self.mic_name, *(str(BASE_VOLUME) for _ in values)],
+        run(["pactl", "set-source-volume", self.mic_name, *(str(self._base) for _ in values)],
             check=False, capture=True)
         time.sleep(0.4)
-        if source_volume_values(self.mic_name) != [BASE_VOLUME] * len(values):
+        # A hardware control can round to its nearest step.
+        if any(abs(value - self._base) > self._base * 0.02 for value in source_volume_values(self.mic_name) or [0]):
             raise ValueError("Could not set the microphone to its base level. Check the input and retry.")
+
+    def raise_by(self, decibels):
+        """Add input gain, up to the most this microphone has; False when nothing changed."""
+        step = min(int(decibels), self.headroom_db - self.raised_db)
+        if step <= 0 or (not self._recorded and not self._remember(source_volume_values(self.mic_name))):
+            return False
+        total = self.raised_db + step
+        value = BASE_VOLUME if total >= self.headroom_db else round(self._base * 10 ** (total / 60.0))
+        if run(["pactl", "set-source-volume", self.mic_name, *([str(value)] * self._channels)],
+               check=False, capture=True).returncode != 0:
+            return False
+        self.raised_db = total
+        time.sleep(0.4)
+        return True
 
     def lower(self, reason):
         """Take the input level down one step; False when it cannot or should not."""
@@ -3060,6 +3111,8 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
         found["default_level_dbfs"] = default_level
         return found
 
+    if gain is not None:
+        raise_microphone_first(gain, run_probe, default_level + LEVEL_SEARCH_START_OFFSET_DB)
     search = run_search()
     first = search
     while gain is not None:
@@ -3067,8 +3120,11 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
         if reason is None or not gain.lower(reason):
             break
         search = run_search()
+    if gain is not None and gain.headroom_db:
+        search["microphone_gain_db"] = gain.gain_db
+        search["microphone_gain_at_maximum"] = not gain.lowered_db and gain.raised_db >= gain.headroom_db
     if gain is not None and gain.lowered_db:
-        search["microphone_gain_db"] = -gain.lowered_db
+        search["microphone_gain_db"] = gain.gain_db
         search["microphone_gain_reasons"] = list(gain.reasons)
         best = max((float(item.get("prominence_db", 0.0)) for item in search.get("attempts") or [{}]),
                    default=0.0)
@@ -3076,7 +3132,7 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
                 and best < MIC_GAIN_MINIMUM_PROMINENCE_DB):
             # Turning the microphone down quietens any room on paper.  If the
             # probe still barely stands out, it was the room after all.
-            search = dict(first, microphone_gain_db=-gain.lowered_db)
+            search = dict(first, microphone_gain_db=gain.gain_db)
     if search["status"] in LEVEL_SEARCH_ABORT_STATUSES:
         warnings, guidance = level_search_advice(search)
         playing = playing_applications()
@@ -3099,6 +3155,31 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
         if (search["linearity"] or {}).get("verdict") in ("compressed", "expanded") else []
     )
     return search
+
+
+def raise_microphone_first(gain, run_probe, quiet_level):
+    """Set the input gain on quiet probes, before any louder one is played.
+
+    Aimed so that a sweep at the usual level lands on the search's target:
+    the speakers then only have to play louder than usual for a microphone
+    whose own gain is not enough.
+    """
+    if not gain.headroom_db:
+        return
+    policy = LevelSearchPolicy()
+    target = policy.target_peak_dbfs + LEVEL_SEARCH_START_OFFSET_DB
+    while gain.raised_db < gain.headroom_db:
+        probe = run_probe(quiet_level)
+        if probe["clipped_samples"] or probe["background_rms_dbfs"] > policy.maximum_background_dbfs:
+            return
+        heard = probe["prominence_db"] >= policy.minimum_prominence_db
+        # The tone itself, not a door or a key that was louder than it.
+        missing = target - probe.get("tonal_peak_dbfs", probe["peak_dbfs"]) if heard else MIC_GAIN_STEP_DB
+        if missing < MIC_GAIN_RAISE_MINIMUM_DB or not gain.raise_by(missing):
+            return
+        measurement_progress(f"Setting microphone gain · {gain.gain_db:+d} dB")
+        if heard:
+            return
 
 
 def capture_measurement(sink_name, mic_name, *args, **kwargs):
@@ -3250,6 +3331,9 @@ def attach_level_search(measurement, level_search):
     measurement["level_search"] = level_search
     warnings, guidance = level_search_advice(level_search)
     lowered = -(level_search.get("microphone_gain_db") or 0)
+    if level_search.get("microphone_gain_at_maximum") and guidance:
+        guidance = ["The microphone is at its highest gain and the test sound at its loudest. "
+                    "Move the microphone closer to the speakers, then measure again."]
     if lowered > 0:
         attempts = level_search.get("attempts") or [{}]
         # The input level comes down in whole steps, so the loudest sweep can

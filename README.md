@@ -222,8 +222,8 @@ as switching ports cannot stop a sweep already playing.
 
 **Every measurement starts from the same point**, a recalibration and a check
 as much as the first run. The speakers go to 0 dB (100%) with left and right
-equal, the microphone to 0 dB, and the volume the system remembers for the
-playback tool is ignored. A calibration also flattens the running filter. A
+equal, the microphone's own hardware to 0 dB, and the volume the system
+remembers for the playback tool is ignored. A calibration also flattens the running filter. A
 muted output, or one at zero, is refused instead of opened up. Your own
 volumes come back when the measurement ends, pass or fail, and after a run
 that was killed.
@@ -238,10 +238,15 @@ response still looks nonlinear, the plugin stops before the full sweeps. Check m
 and automatic gain before retrying.
 
 Setting levels is the plugin's job, the microphone's as much as the speakers'.
-A built-in microphone is often left at full input gain, where the
-preamplifier's own hiss and the rumble below the measured band read as a loud
-room and the quietest probe already clips. When the level search stops for a
-reason that points at that, it lowers the microphone's input level a step
+What the desktop shows as 100% is the most a microphone can amplify, +16 dB on
+one USB microphone and +42 dB on a laptop's own. So a measurement starts where
+the hardware adds nothing, and raises the microphone first, on quiet probes.
+The speakers only play louder than usual when the microphone's own gain is not
+enough. A microphone that reports no such point starts at 100%.
+
+A microphone at full gain can hear its own preamplifier's hiss and the rumble
+below the measured band as a loud room, and clip on the quietest probe. When
+the level search stops for a reason that points at that, it lowers the microphone's input level a step
 (12 dB, three steps at most) and searches again, which also lets the sweeps
 play louder and stand further above the room. The level is put back exactly as
 it was when the measurement ends, pass or fail, and it is written down before

@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -29,13 +30,14 @@ class FakePipeWire:
 
     def __init__(self, values=(65536, 65536), fail=False):
         self.values = list(values)
+        self.base = None                # where the hardware adds no gain, when it says so
         self.fail = fail
         self.calls = []
 
     def pactl_json(self, kind):
         if kind != "sources":
             return []
-        return [{"name": MIC, "mute": False,
+        return [{"name": MIC, "mute": False, "base_volume": {"value": self.base} if self.base else None,
                  "volume": {f"ch{index}": {"value": value} for index, value in enumerate(self.values)}}]
 
     def run(self, args, *, check=True, capture=False):
@@ -108,6 +110,64 @@ class MicrophoneGainTests(GainTestCase):
         with speaker_calibrate.microphone_gain_managed(MIC) as gain:
             self.assertFalse(gain.lower("x"))
             self.assertEqual(gain.lowered_db, 0)
+
+    def quiet_microphone(self, tone_at_base, *, noise=0.0, prominence=20.0):
+        """Probes as a microphone at the current input volume records them."""
+        played = []
+
+        def probe(level):
+            gain = 60.0 * math.log10(self.pipewire.values[0] / self.pipewire.base)
+            played.append((level, round(gain)))
+            tone = tone_at_base + level + 24.0 + gain
+            return {"tonal_peak_dbfs": tone, "peak_dbfs": tone + noise, "prominence_db": prominence,
+                    "clipped_samples": 0, "background_rms_dbfs": -70.0}
+        return probe, played
+
+    def raised(self, tone_at_base, **options):
+        from calibration_dsp import LevelSearchPolicy
+        probe, played = self.quiet_microphone(tone_at_base, **options)
+        with mock.patch.object(speaker_calibrate, "LevelSearchPolicy", LevelSearchPolicy, create=True), \
+             speaker_calibrate.microphone_gain_managed(MIC) as gain:
+            speaker_calibrate.raise_microphone_first(gain, probe, -24.0)
+            return gain, played, list(self.pipewire.values)
+
+    def test_it_starts_where_the_hardware_adds_nothing_whatever_it_was_left_at(self):
+        self.pipewire.base = 13076                      # a laptop whose 100% is +42 dB
+        for before in ([65536, 65536], [30000, 22000], [13076, 13076]):
+            self.pipewire.values = list(before)
+            with speaker_calibrate.microphone_gain_managed(MIC) as gain:
+                self.assertEqual(self.pipewire.values, [13076, 13076])
+                self.assertEqual((gain.gain_db, gain.headroom_db), (0, 42))
+            self.assertEqual(self.pipewire.values, before)
+
+    def test_the_microphone_is_raised_as_far_as_it_needs_on_quiet_probes(self):
+        self.pipewire.base = 13076
+        gain, played, during = self.raised(-41.0)
+        self.assertEqual(gain.gain_db, 23)              # -18 dBFS at the quiet level is -6 at the usual one
+        self.assertEqual(played, [(-24.0, 0)])          # and the speakers played nothing louder for it
+        self.assertEqual(during[0], during[1])
+        self.assertEqual(self.pipewire.values, [65536, 65536])
+
+    def test_a_weak_microphone_stops_at_its_own_maximum(self):
+        self.pipewire.base = 35466                      # a USB microphone whose 100% is +16 dB
+        gain, _, during = self.raised(-51.0)
+        self.assertEqual((gain.gain_db, gain.headroom_db), (16, 16))
+        self.assertEqual(during, [65536, 65536])        # never past what the hardware has
+
+    def test_a_knock_louder_than_the_tone_does_not_set_the_gain(self):
+        self.pipewire.base = 13076
+        self.assertEqual(self.raised(-41.0, noise=15.0)[0].gain_db, 23)
+
+    def test_an_unheard_tone_raises_in_steps_and_ends(self):
+        self.pipewire.base = 13076
+        gain, played, _ = self.raised(-90.0, prominence=1.0)
+        self.assertEqual(gain.gain_db, 42)
+        self.assertEqual([at for _, at in played], [0, 12, 24, 36])
+
+    def test_a_microphone_without_hardware_gain_gets_no_extra_probe(self):
+        self.pipewire.base = 65536
+        gain, played, _ = self.raised(-41.0)
+        self.assertEqual((gain.gain_db, played), (0, []))
 
     def test_a_killed_run_is_repaired_by_the_next_start(self):
         self.pipewire.values = [16461, 16461]
@@ -430,6 +490,13 @@ class ResultTests(unittest.TestCase):
         quality = self.attach(dict(weak, microphone_gain_db=-12))
         self.assertEqual(len(quality["warnings"]), 1)
         self.assertEqual(len(quality["guidance"]), 2)
+
+    def test_at_its_maximum_the_advice_is_to_move_it_closer(self):
+        weak = search("limited-by-maximum-level", -6.0, [{"level_dbfs": -6.0, "peak_dbfs": -17.0}])
+        quality = self.attach(dict(weak, microphone_gain_db=16, microphone_gain_at_maximum=True))
+        self.assertEqual(len(quality["warnings"]), 1)
+        self.assertEqual(len(quality["guidance"]), 1)
+        self.assertIn("closer", quality["guidance"][0])
 
     def test_an_untouched_microphone_gets_no_such_line(self):
         quality = self.attach(search("limited-by-maximum-level", -6.0))

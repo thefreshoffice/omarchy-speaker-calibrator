@@ -761,7 +761,7 @@ Panel {
     rows.push({ key: "Harmonic residual", value: root.fmt(m.worst_harmonic_residual_db, 1) + " dB" })
     if (level && level.microphone_gain_db)
       rows.push({ key: "Mic adjustment", value: root.fmt(level.microphone_gain_db, 1)
-        + " dB during measurement · restored" })
+        + " dB hardware gain" + (level.microphone_gain_at_maximum ? ", its maximum" : "") + " · put back afterwards" })
     var protection = (service.proposal.fit || {}).bass_protection
     if (protection) {
       var bands = protection.harmonic_bands_db || {}
