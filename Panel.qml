@@ -285,9 +285,8 @@ Panel {
   // One line under the Deep bass switch: what it is, or what pressing it does.
   function deepBassDescription() {
     return service.status.deepBass === "on"
-      ? "On. Low notes are suggested by their harmonics, which these speakers can play."
-      : "Off. Your speakers are too small to make low notes at all; on, this plays their "
-        + "harmonics instead and your ear fills in the note that is missing."
+      ? "On. Suggests low notes these speakers cannot play."
+      : "Off. On, it suggests low notes these speakers cannot play."
   }
   // "Recalibrate" says nothing about which microphone did the one in use.
   // Each row now carries its own history: whether it has measured at all,
@@ -603,18 +602,15 @@ Panel {
   function bypassMatchText() {
     var match = Number(((service.status.compare || {}).level_match_db) || 0)
     if (match > -0.05) return ""
-    return ", matched " + Math.abs(match).toFixed(1) + " dB quieter so only the tone changes"
+    return ", " + Math.abs(match).toFixed(1) + " dB quieter to match"
   }
   // The compensator needs to know the listening level, which only the output
   // device knows, so a small service follows the volume and passes it on.
   function loudnessCompensationDescription() {
     if (service.status.loudnessCompensation !== "on")
-      return "Off. Hearing loses bass at low volume; on, the quieter you play, the more bass "
-        + "comes back (ISO 226 equal-loudness curves)."
-    return "On, following the volume"
-      + (service.status.loudnessTracker === "running" ? "" : " — but the service that "
-         + "watches the volume is not running, so the amount is frozen where it was")
-      + ". Nothing changes at full volume; the quieter you play, the more bass comes back."
+      return "Off. On, it adds bass as you turn the volume down."
+    return service.status.loudnessTracker === "running" ? "On. Adds bass as you turn the volume down."
+      : "On, but volume tracking is stopped. The amount stays fixed."
   }
   function heroMeta() {
     if (service.working) return service.message
@@ -1677,6 +1673,7 @@ Panel {
           }
 
           Column {
+            id: resultColumn
             // Keep the result and its actions together, above the sound switches.
             visible: service.status.profile !== null && service.status.profile !== undefined
             width: parent.width
@@ -1785,8 +1782,8 @@ Panel {
               width: parent.width
               label: "Calibration"
               description: service.status.bypass
-                ? "Off — the plain speakers" + root.bypassMatchText()
-                : "On — switch off to hear the speakers as they were" + root.bypassMatchText()
+                ? "Off. The plain speakers" + root.bypassMatchText() + "."
+                : "On. Switch off to compare with the plain speakers."
               checked: !service.status.bypass
               enabled: !service.working
               foreground: root.foreground
@@ -1841,7 +1838,7 @@ Panel {
             Toggle {
               width: parent.width
               label: "Make it louder"
-              description: "Gives back the volume the correction takes away. At full volume the limiter works harder."
+              description: "Gives back the volume the correction takes away."
               checked: root.loudnessMode !== "protected"
               enabled: !service.working
               foreground: root.foreground
@@ -1854,6 +1851,7 @@ Panel {
             }
 
             Column {
+              id: equalizerColumn
               visible: service.status.profile !== null && service.status.profile !== undefined
                 && service.status.profile.fit !== null && service.status.profile.fit !== undefined
               width: parent.width
@@ -1868,7 +1866,12 @@ Panel {
               Canvas {
                 id: eqCanvas
                 width: parent.width
-                height: Style.space(160)
+                // Ends just inside the panel as it opens, whatever stands above it.
+                readonly property real startsAt: resultColumn.y + equalizerColumn.y + y
+                readonly property real room: panel.fittedContentHeight(Style.space(4000), Style.space(760))
+                  - panel.verticalContentInset - startsAt
+                height: Math.round(Math.max(Style.space(110), Math.min(Style.space(200), room)))
+                onHeightChanged: requestPaint()
                 antialiasing: true
                 opacity: service.status.bypass ? 0.35 : 1.0
                 onPaint: root.paintEqualizer(eqCanvas, service.status.profile ? service.status.profile.fit : null)
