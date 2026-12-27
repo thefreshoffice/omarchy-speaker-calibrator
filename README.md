@@ -226,7 +226,10 @@ as much as the first run. The speakers go to their hardware's 0 dB, which is
 remembers for the playback tool is ignored. A calibration also flattens the running filter. A
 muted output, or one at zero, is refused instead of opened up. Your own
 volumes come back when the measurement ends, pass or fail, and after a run
-that was killed.
+that was killed. Speakers or a microphone pulled out during a measurement
+get theirs back when they return and the helper next starts, within a week.
+Music that is playing, or headphones that are plugged in, stop a measurement
+before any volume is raised.
 
 **Then the volume is tested.** Short probes set the sweep level, starting
 quietly, while the plugin reads the output itself: a probe that arrives more
@@ -675,6 +678,7 @@ created outside it and stay behind:
 | `~/.local/share/omarchy-speaker-calibrator/microphone-processing-restore.json` | exists only during a measurement: which microphone switches to put back |
 | `~/.local/share/omarchy-speaker-calibrator/speaker-volume-restore.json` | exists only during a measurement: the speaker volume to put back |
 | `~/.local/share/omarchy-speaker-calibrator/microphone-volume-restore.json` | exists only during a measurement that changed the microphone's input level: what to put back |
+| `~/.local/share/omarchy-speaker-calibrator/volume-restore-owed.json` | exists only after speakers or a microphone were pulled out during a measurement, for a week at most: the volume to give them back when they return |
 | `~/Downloads/*.speaker-calibration.json` | calibrations you exported, or that someone gave you |
 | `~/Downloads/omarchy-tuning-*/` | vendor tunings you exported |
 

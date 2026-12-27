@@ -32,16 +32,19 @@ class FakePipeWire:
         self.values = list(values)
         self.base = None                # where the hardware adds no gain, when it says so
         self.fail = fail
+        self.present = True             # False once the microphone is pulled out
         self.calls = []
 
     def pactl_json(self, kind):
-        if kind != "sources":
+        if kind != "sources" or not self.present:
             return []
         return [{"name": MIC, "mute": False, "base_volume": {"value": self.base} if self.base else None,
                  "volume": {f"ch{index}": {"value": value} for index, value in enumerate(self.values)}}]
 
     def run(self, args, *, check=True, capture=False):
         self.calls.append(args)
+        if args[:2] == ["pactl", "set-source-volume"] and not self.present:
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="")
         if args[:2] == ["pactl", "set-source-volume"] and not self.fail:
             if args[3].endswith("dB"):
                 factor = 10 ** (float(args[3][:-2]) / 60.0)      # PipeWire's cubic volume
@@ -58,7 +61,8 @@ class GainTestCase(unittest.TestCase):
         data = Path(self.folder.name) / "data"
         data.mkdir(mode=0o700)
         self.pipewire = FakePipeWire()
-        for name, value in (("DATA", data), ("MIC_GAIN_STATE", data / "microphone-volume-restore.json")):
+        for name, value in (("DATA", data), ("MIC_GAIN_STATE", data / "microphone-volume-restore.json"),
+                            ("OWED_VOLUME_STATE", data / "volume-restore-owed.json")):
             patch = mock.patch.object(speaker_calibrate, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -178,6 +182,119 @@ class MicrophoneGainTests(GainTestCase):
         self.assertEqual(self.pipewire.values, [65536, 65536])
         self.assertFalse(speaker_calibrate.MIC_GAIN_STATE.exists())
 
+    def test_a_microphone_pulled_out_says_so_and_gets_its_level_back_when_it_returns(self):
+        self.pipewire.values = [9000, 9000]
+        with self.assertRaisesRegex(ValueError, "microphone was disconnected"):
+            with speaker_calibrate.microphone_gain_managed(MIC):
+                self.pipewire.present = False
+        # It comes back at the level the measurement left it at, not the user's.
+        owed = speaker_calibrate.OWED_VOLUME_STATE
+        self.assertFalse(speaker_calibrate.MIC_GAIN_STATE.exists())
+        self.assertEqual(json.loads(owed.read_text())["sources"][MIC]["values"], [9000, 9000])
+        speaker_calibrate.restore_owed_volumes()                 # still out
+        self.assertTrue(owed.exists())
+        self.pipewire.present, self.pipewire.values = True, [65536, 65536]
+        speaker_calibrate.restore_owed_volumes()
+        self.assertEqual(self.pipewire.values, [9000, 9000])
+        self.assertFalse(owed.exists())
+
+    def test_a_microphone_that_returns_and_was_set_by_hand_is_left_alone(self):
+        self.pipewire.values = [9000, 9000]
+        with self.assertRaisesRegex(ValueError, "microphone was disconnected"):
+            with speaker_calibrate.microphone_gain_managed(MIC) as gain:
+                gain.lower("background-too-loud")
+                left = list(self.pipewire.values)
+                self.pipewire.present = False
+        owed = json.loads(speaker_calibrate.OWED_VOLUME_STATE.read_text())["sources"][MIC]
+        self.assertEqual([owed["left"]] * 2, left)               # where the measurement had it
+        self.pipewire.present, self.pipewire.values = True, [20000, 20000]
+        speaker_calibrate.restore_owed_volumes()
+        self.assertEqual(self.pipewire.values, [20000, 20000])
+        self.assertFalse(speaker_calibrate.OWED_VOLUME_STATE.exists())
+
+    def test_a_microphone_pulled_out_during_the_level_search_says_so_too(self):
+        # Silence there reads as a cable to check or another microphone to try.
+        with self.assertRaisesRegex(ValueError, "microphone was disconnected") as caught:
+            with speaker_calibrate.microphone_gain_managed(MIC):
+                self.pipewire.present = False
+                raise speaker_calibrate.NoSignal("The microphone did not pick up the level probe.")
+        self.assertNotIsInstance(caught.exception, speaker_calibrate.NoSignal)
+        with self.assertRaisesRegex(speaker_calibrate.NoSignal, "did not pick up"):
+            with speaker_calibrate.microphone_gain_managed(MIC):
+                raise speaker_calibrate.NoSignal("The microphone did not pick up the level probe.")
+
+    def test_a_level_that_would_not_go_back_stays_owed(self):
+        speaker_calibrate.owe_volume("sources", MIC, [9000, 9000])
+        self.pipewire.fail = True
+        speaker_calibrate.restore_owed_volumes()
+        self.assertEqual(list(json.loads(speaker_calibrate.OWED_VOLUME_STATE.read_text())["sources"]), [MIC])
+        self.pipewire.fail = False
+        speaker_calibrate.restore_owed_volumes()
+        self.assertEqual(self.pipewire.values, [9000, 9000])
+        self.assertFalse(speaker_calibrate.OWED_VOLUME_STATE.exists())
+
+    def test_what_a_measurement_adds_while_another_helper_gives_back_is_kept(self):
+        # A status poll gives this microphone its level back; a measurement that
+        # ends while it asks the sound server writes down what it owes to speakers.
+        speakers = "alsa_output.usb-Generic_USB_Speakers-00.analog-stereo"
+        speaker_calibrate.owe_volume("sources", MIC, [9000, 9000])
+        answer = self.pipewire.run
+
+        def meanwhile(args, **options):
+            if args[:2] == ["pactl", "set-source-volume"]:
+                speaker_calibrate.owe_volume("sinks", speakers, [20000, 20000])
+            return answer(args, **options)
+        with mock.patch.object(speaker_calibrate, "run", side_effect=meanwhile):
+            speaker_calibrate.restore_owed_volumes()
+        self.assertEqual(self.pipewire.values, [9000, 9000])
+        self.assertEqual(json.loads(speaker_calibrate.OWED_VOLUME_STATE.read_text()),
+                         {"sinks": {speakers: {"values": [20000, 20000], "since": mock.ANY}}})
+
+    def test_what_is_owed_to_one_microphone_survives_a_measurement_with_another(self):
+        other = "alsa_input.usb-Generic_USB_Microphone-00.mono-fallback"
+        speaker_calibrate.owe_volume("sources", other, [30000])
+        self.pipewire.values = [9000, 9000]
+        with speaker_calibrate.microphone_gain_managed(MIC):
+            pass
+        self.assertEqual(self.pipewire.values, [9000, 9000])
+        self.assertEqual(list(json.loads(speaker_calibrate.OWED_VOLUME_STATE.read_text())["sources"]), [other])
+
+    def test_what_is_owed_is_forgotten_after_a_week_and_read_with_suspicion(self):
+        owed = speaker_calibrate.OWED_VOLUME_STATE
+        now = speaker_calibrate.time.time()
+        owed.write_text(json.dumps({"sources": {
+            MIC: {"values": [9000, 9000], "since": now - 8 * 86400},
+            "-rf": {"values": [9000], "since": now}, "x.y": {"values": ["-rf"], "since": now},
+            "a.b": {"values": [10 ** 9], "since": now}, "c.d": {"values": [9000], "since": "soon"},
+            "e.f": {"values": [9000], "since": 10 ** 400}, "g.h": {"values": [9000], "since": float("nan")},
+            "i.j": {"values": [9000], "since": -now}, "k.l": {"values": [9000], "since": float("inf")}},
+            "elsewhere": {MIC: {"values": [9000], "since": now}}}))
+        owed.chmod(0o600)
+        self.assertEqual(speaker_calibrate.owed_volumes(), {})
+        speaker_calibrate.restore_owed_volumes()
+        self.assertEqual([call for call in self.pipewire.calls if "set-source-volume" in call], [])
+        self.assertFalse(owed.exists())
+
+    def test_a_tone_that_was_not_found_is_one_step_not_all_the_gain_there_is(self):
+        # No tonal block, and clicks that still stood out: the tone then reads as -240 dBFS.
+        self.pipewire.base = 13076
+        steps = []
+
+        def probe(level):
+            steps.append(round(60.0 * math.log10(self.pipewire.values[0] / self.pipewire.base)))
+            return {"tonal_peak_dbfs": -240.0, "tonal_blocks": 0, "peak_dbfs": -19.8, "prominence_db": 23.0,
+                    "clipped_samples": 0, "background_rms_dbfs": -60.0}
+        from calibration_dsp import LevelSearchPolicy
+        with mock.patch.object(speaker_calibrate, "LevelSearchPolicy", LevelSearchPolicy, create=True), \
+             speaker_calibrate.microphone_gain_managed(MIC) as gain:
+            speaker_calibrate.raise_microphone_first(gain, probe, -24.0)
+        self.assertEqual(steps[:3], [0, 12, 24])
+
+    def test_a_failed_measurement_keeps_its_own_message_when_the_microphone_is_there(self):
+        with self.assertRaisesRegex(ValueError, "too loud"):
+            with speaker_calibrate.microphone_gain_managed(MIC):
+                raise ValueError("Background sound is too loud.")
+
     def test_a_record_of_a_run_still_alive_is_left_to_it(self):
         speaker_calibrate.MIC_GAIN_STATE.write_text(json.dumps(
             {"pid": speaker_calibrate.os.getpid(), "microphone": MIC, "values": [65536]}))
@@ -210,19 +327,38 @@ class SpeakerBaseTests(unittest.TestCase):
         self.muted = False
         self.obeys = True
         data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.port = None
+        self.playing = False
+        self.listened = []
+        self.turned = None              # what the user turns the volume to while the speakers are listened to
+        self.lands = None               # where a control in steps ends up when asked for 100%
         self.enterContext(mock.patch.multiple(
             speaker_calibrate, DATA=data, SPEAKER_VOLUME_STATE=data / "speaker-volume-restore.json",
-            pactl_json=self.sinks, run=self.run_command))
+            OWED_VOLUME_STATE=data / "volume-restore-owed.json",
+            pactl_json=self.sinks, run=self.run_command, load_dsp=lambda: None,
+            refuse_playing_speakers=self.listen))
         self.enterContext(mock.patch.object(speaker_calibrate.time, "sleep"))
         self.state = speaker_calibrate.SPEAKER_VOLUME_STATE
+        self.owed = speaker_calibrate.OWED_VOLUME_STATE
 
     def sinks(self, kind):
-        return [{"name": name, "mute": self.muted, "volume": {str(i): {"value": v} for i, v in enumerate(values)}}
+        return [{"name": name, "mute": self.muted, "active_port": self.port,
+                 "volume": {str(i): {"value": v} for i, v in enumerate(values)}}
                 for name, values in self.volumes.items()]
 
+    def listen(self, names, remember=False):
+        self.listened.append((list(names), [list(values) for values in self.volumes.values()]))
+        if self.turned is not None:
+            self.volumes[SINK] = list(self.turned)
+        if self.playing:
+            raise speaker_calibrate.SpeakersPlaying("Sound is playing through the speakers.")
+
     def run_command(self, args, **options):
+        if args[:2] == ["pactl", "set-sink-volume"] and (args[2] not in self.volumes or self.obeys is None):
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="")     # pulled out, or no answer
         if args[:2] == ["pactl", "set-sink-volume"] and self.obeys:
-            self.volumes[args[2]] = [int(value) for value in args[3:]]
+            self.volumes[args[2]] = [self.lands if self.lands and int(value) == 65536 else int(value)
+                                     for value in args[3:]]
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
     def base(self):
@@ -237,6 +373,77 @@ class SpeakerBaseTests(unittest.TestCase):
             self.assertEqual(json.loads(self.state.read_text())["sinks"], {SINK: [58982, 40000]})
         self.assertEqual(self.volumes[SINK], [58982, 40000])
         self.assertFalse(self.state.exists())
+
+    def test_music_that_is_playing_never_gets_the_full_volume(self):
+        self.playing = True
+        with self.assertRaisesRegex(ValueError, "Sound is playing"):
+            with self.base():
+                self.fail("measured over music")
+        # Listened to at the user's own volume, and only on the real speakers.
+        self.assertEqual(self.listened, [([SINK], [[58982, 40000], [65536, 65536]])])
+        self.assertEqual(self.volumes[SINK], [58982, 40000])
+        self.assertFalse(self.state.exists())
+
+    def test_nor_when_only_the_calibrated_output_in_front_of_them_is_turned_down(self):
+        self.volumes = {SINK: [65536, 65536], "omarchy_speaker_tuning": [20000, 20000]}
+        self.playing = True
+        with self.assertRaisesRegex(ValueError, "Sound is playing"):
+            with self.base():
+                self.fail("measured over music")
+        self.assertEqual(self.listened, [([SINK], [[65536, 65536], [20000, 20000]])])     # at the real speakers
+        self.assertEqual(self.volumes["omarchy_speaker_tuning"], [20000, 20000])
+
+    def test_a_volume_turned_while_the_speakers_were_listened_to_is_the_one_given_back(self):
+        self.turned = [9830, 9830]
+        with self.base():
+            self.assertEqual(self.volumes[SINK], [65536, 65536])
+            self.assertEqual(json.loads(self.state.read_text())["sinks"], {SINK: [9830, 9830]})
+        self.assertEqual(self.volumes[SINK], [9830, 9830])
+
+    def test_a_volume_turned_to_zero_meanwhile_is_not_opened_up(self):
+        self.turned = [0, 0]
+        with self.assertRaisesRegex(speaker_calibrate.DeviceSilenced, "zero"):
+            with self.base():
+                self.fail("measured on speakers that were turned off")
+        self.assertEqual(self.volumes[SINK], [0, 0])
+        self.assertFalse(self.state.exists())
+
+    def test_a_check_around_its_measurement_gives_the_volume_back_on_a_control_in_steps(self):
+        # Asked for 100%, this output lands half a decibel under it.  The inner
+        # measurement took that for a volume of the user's, and wrote it over theirs.
+        self.lands = 64290
+        with self.base():
+            with self.base():
+                self.assertEqual(json.loads(self.state.read_text())["sinks"], {SINK: [58982, 40000]})
+            self.assertEqual(self.volumes[SINK], [64290, 64290])         # still held for the outer one
+        self.assertEqual(self.volumes[SINK], [58982, 40000])
+        with self.base():                                                # and nothing is held after it
+            self.assertEqual(self.volumes[SINK], [64290, 64290])
+        self.assertEqual(self.volumes[SINK], [58982, 40000])
+
+    def test_speakers_pulled_out_say_so_whatever_the_measurement_made_of_the_silence(self):
+        with self.assertRaisesRegex(ValueError, "speakers were disconnected") as caught:
+            with self.base():
+                del self.volumes[SINK]
+                raise speaker_calibrate.NoSignal("The microphone did not pick up the level probe.")
+        self.assertNotIsInstance(caught.exception, speaker_calibrate.NoSignal)
+        self.volumes[SINK] = [58982, 40000]
+        with self.assertRaisesRegex(speaker_calibrate.NoSignal, "did not pick up"):
+            with self.base():
+                raise speaker_calibrate.NoSignal("The microphone did not pick up the level probe.")
+
+    def test_headphones_that_are_in_never_get_the_full_volume(self):
+        self.port = "analog-output-headphones"
+        with self.assertRaisesRegex(ValueError, "headphones"):
+            with self.base():
+                self.fail("measured on headphones")
+        self.assertEqual((self.volumes[SINK], self.listened), ([58982, 40000], []))
+
+    def test_speakers_already_at_their_base_are_left_to_the_probe_s_own_check(self):
+        self.volumes[SINK] = [65536, 65536]
+        with self.base():
+            pass
+        self.assertEqual(self.listened, [])
 
     def test_a_failed_measurement_gives_the_volume_back(self):
         with self.assertRaisesRegex(ValueError, "too loud"):
@@ -264,6 +471,72 @@ class SpeakerBaseTests(unittest.TestCase):
                 self.volumes[SINK] = [20000, 20000]
         self.assertEqual(self.volumes[SINK], [20000, 20000])
 
+    def unplugged_during_a_measurement(self):
+        with self.assertRaisesRegex(ValueError, "speakers were disconnected"):
+            with self.base():
+                del self.volumes[SINK]
+        self.assertFalse(self.state.exists())
+        self.assertEqual(json.loads(self.owed.read_text())["sinks"][SINK]["values"], [58982, 40000])
+
+    def test_speakers_pulled_out_get_their_volume_back_when_they_return(self):
+        self.unplugged_during_a_measurement()
+        speaker_calibrate.restore_owed_volumes()                 # still out
+        self.assertTrue(self.owed.exists())
+        self.volumes[SINK] = [65536, 65536]                      # back, as loud as the measurement left them
+        speaker_calibrate.restore_owed_volumes()
+        self.assertEqual(self.volumes[SINK], [58982, 40000])
+        self.assertFalse(self.owed.exists())
+
+    def test_what_is_still_owed_is_left_as_it_is_written(self):
+        self.unplugged_during_a_measurement()
+        written = self.owed.stat().st_ino
+        speaker_calibrate.restore_owed_volumes()
+        self.assertEqual(self.owed.stat().st_ino, written)
+
+    def test_a_volume_that_would_not_go_back_is_owed_too(self):
+        with self.base():
+            self.obeys = None                                   # the sound server stops answering
+        self.assertEqual(self.volumes[SINK], [65536, 65536])
+        self.assertEqual(json.loads(self.owed.read_text())["sinks"][SINK]["values"], [58982, 40000])
+        speaker_calibrate.restore_owed_volumes()                # and still does not
+        self.assertEqual(list(json.loads(self.owed.read_text())["sinks"]), [SINK])
+        self.obeys = True
+        speaker_calibrate.restore_owed_volumes()
+        self.assertEqual(self.volumes[SINK], [58982, 40000])
+        self.assertFalse(self.owed.exists())
+
+    def test_speakers_that_return_and_were_turned_by_hand_are_left_alone(self):
+        self.unplugged_during_a_measurement()
+        self.volumes[SINK] = [20000, 20000]
+        speaker_calibrate.restore_owed_volumes()
+        self.assertEqual(self.volumes[SINK], [20000, 20000])
+        self.assertFalse(self.owed.exists())
+
+    def test_what_is_owed_to_speakers_that_never_return_is_forgotten_after_a_week(self):
+        self.unplugged_during_a_measurement()
+        owed = json.loads(self.owed.read_text())
+        owed["sinks"][SINK]["since"] -= 8 * 86400
+        self.owed.write_text(json.dumps(owed))
+        speaker_calibrate.restore_owed_volumes()
+        self.assertFalse(self.owed.exists())
+
+    def test_what_is_owed_survives_a_measurement_on_other_speakers(self):
+        # The laptop's own speakers are measured while the USB ones are still out.
+        usb = "alsa_output.usb-Generic_USB_Speakers-00.analog-stereo"
+        speaker_calibrate.owe_volume("sinks", usb, [20000, 20000])
+        with self.base():
+            pass
+        self.assertEqual(self.volumes[SINK], [58982, 40000])
+        self.assertEqual(list(json.loads(self.owed.read_text())["sinks"]), [usb])
+
+    def test_only_what_could_not_be_given_back_is_owed(self):
+        self.volumes["omarchy_speaker_tuning"] = [30000, 30000]
+        with self.assertRaisesRegex(ValueError, "speakers were disconnected"):
+            with self.base():
+                del self.volumes[SINK]
+        self.assertEqual(self.volumes["omarchy_speaker_tuning"], [30000, 30000])
+        self.assertEqual(list(json.loads(self.owed.read_text())["sinks"]), [SINK])
+
     def test_a_killed_run_is_repaired_and_a_strange_record_is_not_trusted(self):
         self.volumes[SINK] = [65536, 65536]
         for sinks, after in (({SINK: ["-rf"]}, 65536), ({"-rf": [1]}, 65536), ({SINK: [10 ** 9]}, 65536),
@@ -278,12 +551,14 @@ class SpeakerBaseTests(unittest.TestCase):
 class PlaybackLevelTests(unittest.TestCase):
     """The probe tests the volume: what arrives must be what was asked for."""
 
-    def probe(self, arrives_db, filters=None, asked=-20.0):
+    def probe(self, arrives_db, filters=None, asked=-20.0, volume=None):
         import numpy as np
+        standing = {"volume": {"l": {"value": volume}, "r": {"value": volume}}} if volume else {}
         with (tempfile.TemporaryDirectory() as folder,
               mock.patch.multiple(
                   speaker_calibrate, create=True, np=np, DATA=Path(folder),
-                  pactl_json=lambda kind: [{"name": SINK, "index": 4, "sample_specification": "s32le 2ch 48000Hz"}],
+                  pactl_json=lambda kind: [dict(standing, name=SINK, index=4,
+                                                sample_specification="s32le 2ch 48000Hz")],
                   channel_count=lambda item: 2, linked_smart_filters=lambda sinks: filters or {},
                   stop_recorder=lambda recorder: None,
                   read_pcm16_wave_channels=lambda path, rate: np.array([[0.0, 10 ** (arrives_db / 20)]])),
@@ -302,6 +577,17 @@ class PlaybackLevelTests(unittest.TestCase):
             self.probe(-15.36)
         with self.assertRaisesRegex(ValueError, "6.0 dB too quiet"):
             self.probe(-26.0)
+
+    def test_speakers_at_their_own_zero_below_100_percent_pass_on_either_kind_of_monitor(self):
+        at_zero = 41350                                          # 12 dB under 100%, where the amplifier adds nothing
+        self.probe(-20.1, volume=at_zero)                        # a monitor before the output's volume
+        self.probe(-32.1, volume=at_zero)                        # and one that follows it
+        with self.assertRaisesRegex(ValueError, "4.6 dB too loud"):
+            self.probe(-15.36, volume=at_zero)
+        with self.assertRaisesRegex(ValueError, "6.0 dB too quiet"):
+            self.probe(-38.0, volume=at_zero)
+        with self.assertRaisesRegex(ValueError, "6.0 dB too quiet"):
+            self.probe(-26.0, volume=at_zero)
 
     def test_nothing_to_compare_does_not_block(self):
         self.probe(-200.0)
@@ -456,6 +742,13 @@ class LevelSearchWithGainTests(GainTestCase):
                                                      "prominence_db": 7.0, "peak_dbfs": -20.0}])
         with self.assertRaisesRegex(ValueError, "background-too-loud"):
             self.find([search("background-too-loud"), quiet_on_paper])
+        self.assertEqual(self.pipewire.values, [65536, 65536])
+
+    def test_a_room_so_loud_that_the_probe_is_lost_in_it_fails_as_a_loud_room(self):
+        # Not as speakers to unmute, and not as a reason to try another microphone.
+        with self.assertRaisesRegex(ValueError, "background-too-loud") as caught:
+            self.find([search("background-too-loud"), search("no-signal", -6.0)])
+        self.assertNotIsInstance(caught.exception, speaker_calibrate.NoSignal)
         self.assertEqual(self.pipewire.values, [65536, 65536])
 
     def test_silence_is_not_a_reason_to_turn_the_microphone_down(self):

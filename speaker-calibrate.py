@@ -762,15 +762,15 @@ def refuse_silenced_devices(sink_names, mic_name):
         reason = silenced_reason(sinks.get(name))
         if reason:
             raise DeviceSilenced(
-                f"{short_label(label(sinks[name]))} {reason} in the sound settings, so nothing "
-                "was played. Unmute it or raise its volume, then measure again.")
+                f"The speaker output {short_label(label(sinks[name]))} {reason} in the sound settings, "
+                "so nothing was played. Unmute it or raise its volume, then measure again.")
         refuse_headphone_port(sinks.get(name, {}))
     reason = silenced_reason(sources.get(mic_name))
     if reason:
         raise DeviceSilenced(
-            f"{short_label(label(sources[mic_name]))} {reason} in the sound settings, so it would "
-            "record nothing and nothing was played. Unmute it or raise its input volume, then "
-            "measure again.")
+            f"The microphone {short_label(label(sources[mic_name]))} {reason} in the sound settings, "
+            "so it would record nothing and nothing was played. Unmute it or raise its input volume, "
+            "then measure again.")
 
 
 def linked_smart_filters(sinks):
@@ -2640,6 +2640,106 @@ MIC_GAIN_STEP_DB = 12
 MIC_GAIN_STEPS = 3
 MIC_GAIN_RAISE_MINIMUM_DB = 3
 MIC_GAIN_STATE = DATA / "microphone-volume-restore.json"
+# A device pulled out during a measurement comes back at the level the
+# measurement left it at, which for speakers is their loudest.  What could not
+# be given back is written here, by device, and given back when the device is
+# there at a later start of the helper; after a week it is forgotten.
+OWED_VOLUME_STATE = DATA / "volume-restore-owed.json"
+OWED_VOLUME_SECONDS = 7 * 86400
+OWED_VOLUME_COMMANDS = {"sinks": "set-sink-volume", "sources": "set-source-volume"}
+
+
+def owed_volumes():
+    """Levels still to give back, read with the suspicion every record here is read with."""
+    try:
+        state = json.loads(read_text_bounded(OWED_VOLUME_STATE, 16384, missing_ok=True) or "null")
+    except (OSError, ValueError, RecursionError):
+        state = None
+    owed = {}
+    for kind in OWED_VOLUME_COMMANDS:
+        entries = state.get(kind) if isinstance(state, dict) else None
+        for name, entry in (entries.items() if isinstance(entries, dict) else ()):
+            values = entry.get("values") if isinstance(entry, dict) else None
+            since = entry.get("since") if isinstance(entry, dict) else None
+            left = entry.get("left") if isinstance(entry, dict) else None
+            # The bounds come first: no sum is taken of a number that is not a time.
+            if (isinstance(name, str) and SINK_NAME_PATTERN.fullmatch(name) and _raw_volumes(values)
+                    and (kind == "sinks" or all(value > 0 for value in values))
+                    and isinstance(since, (int, float)) and not isinstance(since, bool)
+                    and 0 < since < 1e11 and 0 <= time.time() - since < OWED_VOLUME_SECONDS):
+                owed.setdefault(kind, {})[name] = {"values": values, "since": since}
+                if _raw_volumes([left]) and left > 0:
+                    owed[kind][name]["left"] = left
+    return owed
+
+
+def write_owed_volumes(owed):
+    if any(owed.values()):
+        secure_directory(DATA)
+        write_atomic(OWED_VOLUME_STATE, json.dumps(owed) + "\n")
+    else:
+        with contextlib.suppress(OSError):
+            OWED_VOLUME_STATE.unlink()
+
+
+@contextlib.contextmanager
+def owed_volumes_locked():
+    """One helper at a time reads the record and writes it back.
+
+    A status poll that gives one device its volume back would otherwise write
+    its older view over what a measurement, ending at that moment, added.
+    Held for the read and the write only, never while the sound server is asked.
+    """
+    descriptor = None
+    with contextlib.suppress(OSError):
+        secure_directory(DATA)
+        descriptor = os.open(DATA, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+    try:
+        yield
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def owe_volume(kind, name, values, left=None):
+    """Write down a level that could not be given back, and where the measurement left the device."""
+    with owed_volumes_locked():
+        owed = owed_volumes()
+        owed.setdefault(kind, {})[name] = {"values": list(values), "since": time.time(),
+                                           **({"left": left} if left else {})}
+        write_owed_volumes(owed)
+
+
+def restore_owed_volumes():
+    """Give back the level of a device that was not there when its measurement ended."""
+    settled = []
+    for kind, entries in owed_volumes().items():
+        try:
+            listed = pactl_json(kind)
+        except (subprocess.CalledProcessError, ValueError, OSError):
+            continue
+        for name, entry in entries.items():
+            current = sink_volume_values(listed, name)
+            if current is None:
+                continue                                    # still out
+            # Where the measurement left it: speakers at their base.  Found
+            # anywhere else, it was turned by hand since, and that is newer.
+            left, step = (sink_base_volume(listed, name), VOLUME_STEP_DB) if kind == "sinks" \
+                else (entry.get("left"), MIC_GAIN_RAISE_MINIMUM_DB)
+            if left is None or volume_near(current, left, step):
+                if run(["pactl", OWED_VOLUME_COMMANDS[kind], name, *map(str, entry["values"])],
+                       check=False, capture=True).returncode != 0:
+                    continue                                # not just now: still owed
+            settled.append((kind, name, entry["since"]))
+    with owed_volumes_locked():
+        owed = owed_volumes()
+        for kind, name, since in settled:
+            if owed.get(kind, {}).get(name, {}).get("since") == since:
+                del owed[kind][name]
+        if settled or not any(owed.values()):
+            # Not rewritten while nothing changed.
+            write_owed_volumes({kind: entries for kind, entries in owed.items() if entries})
 HOT_MICROPHONE_STATUSES = ("background-too-loud", "clipping-at-minimum-level", "limited-by-minimum-level")
 # Lowered for a loud background, the room still has to prove it was the
 # microphone: the probe must then stand this far above what is left.
@@ -2684,6 +2784,14 @@ def device_base_volume(items, name):
     return BASE_VOLUME
 
 
+def source_listed(mic_name):
+    """False only when the sound server answers and does not have this source."""
+    try:
+        return any(item.get("name") == mic_name for item in pactl_json("sources"))
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        return True
+
+
 def source_base_volume(mic_name):
     try:
         return device_base_volume(pactl_json("sources"), mic_name)
@@ -2697,7 +2805,7 @@ def volume_near(values, wanted, decibels):
         value > 0 and abs(60.0 * math.log10(value / wanted)) <= decibels for value in values)
 
 
-def restore_microphone_volume(*, own=False):
+def restore_microphone_volume(*, own=False, left=None):
     """Put a microphone's input level back after a measurement changed it.
 
     The record is written before the level is touched, so a run that was
@@ -2719,6 +2827,8 @@ def restore_microphone_volume(*, own=False):
                     for value in values)):
         done = run(["pactl", "set-source-volume", name] + [str(value) for value in values],
                    check=False, capture=True).returncode == 0
+        if not done:
+            owe_volume("sources", name, values, left)
     try:
         MIC_GAIN_STATE.unlink()
     except OSError:
@@ -2738,6 +2848,7 @@ class MicrophoneGain:
         self._channels = 0
         self.reasons = []
         self._recorded = False
+        self.present_at_start = False
 
     def _remember(self, values):
         if not values or not SINK_NAME_PATTERN.fullmatch(str(self.mic_name)):
@@ -2762,6 +2873,7 @@ class MicrophoneGain:
         values = source_volume_values(self.mic_name)
         if not values:
             return
+        self.present_at_start = True
         self._base = source_base_volume(self.mic_name)
         self._channels = len(values)
         self.headroom_db = int(60.0 * math.log10(BASE_VOLUME / self._base) + 0.01)
@@ -2809,8 +2921,14 @@ class MicrophoneGain:
 
     def restore(self):
         if self._recorded:
-            restore_microphone_volume(own=True)
+            # Where this measurement leaves the input, should it be gone by now.
+            left = min(BASE_VOLUME, round(self._base * 10 ** (self.gain_db / 60.0)))
+            restore_microphone_volume(own=True, left=left)
             self._recorded = False
+
+
+MICROPHONE_DISCONNECTED = "The microphone was disconnected during the measurement. Connect it and measure again."
+SPEAKERS_DISCONNECTED = "The speakers were disconnected during the measurement. Connect them and measure again."
 
 
 @contextlib.contextmanager
@@ -2818,7 +2936,15 @@ def microphone_gain_managed(mic_name):
     gain = MicrophoneGain(mic_name)
     try:
         gain.start_from_base()
-        yield gain
+        try:
+            yield gain
+        except ValueError:
+            # What it recorded after that is silence, which reads as a dozen other faults.
+            if gain.present_at_start and not source_listed(mic_name):
+                raise ValueError(MICROPHONE_DISCONNECTED) from None
+            raise
+        if gain.present_at_start and not source_listed(mic_name):
+            raise ValueError(MICROPHONE_DISCONNECTED)
     finally:
         gain.restore()
 
@@ -2881,10 +3007,17 @@ def restore_speaker_volume(*, own=False):
         # Turned by hand in the meantime: that choice is newer than the record.
         if current is not None and not volume_near(current, sink_base_volume(sinks, name), VOLUME_STEP_DB):
             continue
-        done = set_sink_volume(name, values) and done
+        if not set_sink_volume(name, values):
+            # Pulled out, or the sound server is not answering just now.
+            done = False
+            owe_volume("sinks", name, values)
     with contextlib.suppress(OSError):
         SPEAKER_VOLUME_STATE.unlink()
     return done
+
+
+# The outputs this process is holding at their base right now.
+_HELD_AT_BASE = set()
 
 
 @contextlib.contextmanager
@@ -2896,29 +3029,63 @@ def speakers_at_base(sink_names):
     zero, is refused rather than opened up: that silence was asked for.
     """
     names = list(dict.fromkeys(name for name in sink_names if name))
-    try:
-        sinks = pactl_json("sinks")
-    except (subprocess.CalledProcessError, ValueError, OSError):
-        sinks = []
-    changed = {}
-    for name in names:
-        item = next((item for item in sinks if item.get("name") == name), None)
-        reason = silenced_reason(item)
-        if reason:
-            raise DeviceSilenced(
-                f"{short_label(label(item))} {reason} in the sound settings, so nothing "
-                "was played. Unmute it or raise its volume, then measure again.")
-        values = sink_volume_values(sinks, checked_sink_name(name))
-        if values is None:
-            raise ValueError("Cannot read the speaker volume, so nothing was played. Check the output and retry.")
-        if not volume_near(values, sink_base_volume(sinks, name), 0.1):
-            changed[name] = values
+    if _HELD_AT_BASE.issuperset(names):
+        # A check wraps its own measurement.  The volume is the outer one's to
+        # hold and to give back: set again on an output that lands a step off
+        # its base, the inner one wrote its record over the user's own volume.
+        yield
+        return
+
+    def standing():
+        """The sinks as they are, and the volumes among them that are not at their base."""
+        try:
+            sinks = pactl_json("sinks")
+        except (subprocess.CalledProcessError, ValueError, OSError):
+            sinks = []
+        changed = {}
+        for name in names:
+            item = next((item for item in sinks if item.get("name") == name), None)
+            reason = silenced_reason(item)
+            if reason:
+                raise DeviceSilenced(
+                    f"The speaker output {short_label(label(item))} {reason} in the sound settings, "
+                    "so nothing was played. Unmute it or raise its volume, then measure again.")
+            values = sink_volume_values(sinks, checked_sink_name(name))
+            if values is None:
+                raise ValueError("Cannot read the speaker volume, so nothing was played. Check the output and retry.")
+            if not volume_near(values, sink_base_volume(sinks, name), 0.1):
+                changed[name] = values
+        return sinks, changed
+
+    sinks, changed = standing()
+    if changed:
+        # Before the volume goes up, not after it: music that is playing, or
+        # headphones that are in, would get the full volume for as long as it
+        # takes to notice them.  Whichever of the outputs is turned down, the
+        # sound is heard at the real one.
+        for name in names:
+            refuse_headphone_port(next((item for item in sinks if item.get("name") == name), {}))
+        load_dsp()
+        refuse_playing_speakers([name for name in names if is_physical_sink(name)])
+        # That took a second.  What was turned meanwhile is the user's own.
+        sinks, changed = standing()
 
     def at_base():
-        now = pactl_json("sinks")
+        try:
+            now = pactl_json("sinks")
+        except (subprocess.CalledProcessError, ValueError, OSError):
+            return False
         return all(volume_near(sink_volume_values(now, name), sink_base_volume(sinks, name), VOLUME_STEP_DB)
                    for name in names)
 
+    def pulled_out():
+        try:
+            present = {item.get("name") for item in pactl_json("sinks")}
+        except (subprocess.CalledProcessError, ValueError, OSError):
+            return False
+        return any(name not in present for name in names)
+
+    held = set(names) - _HELD_AT_BASE
     try:
         if changed:
             secure_directory(DATA)
@@ -2929,10 +3096,20 @@ def speakers_at_base(sink_names):
             time.sleep(0.3)
             if not at_base():
                 raise ValueError("Could not set the speakers to their base volume. Check the output and retry.")
-        yield
+        _HELD_AT_BASE.update(held)
+        try:
+            yield
+        except ValueError:
+            # Whatever the measurement made of the silence, this is why.
+            if pulled_out():
+                raise ValueError(SPEAKERS_DISCONNECTED) from None
+            raise
         if not at_base():
+            if pulled_out():
+                raise ValueError(SPEAKERS_DISCONNECTED)
             raise ValueError("The speaker volume changed during the measurement. Leave it alone and measure again.")
     finally:
+        _HELD_AT_BASE.difference_update(held)
         if changed:
             restore_speaker_volume(own=True)
 
@@ -2982,7 +3159,12 @@ def playback_level_checked(sink_name, level_dbfs):
     if peak <= 1e-4:
         return
     difference = 20.0 * math.log10(peak) - level_dbfs
-    if abs(difference) > PLAYBACK_TOLERANCE_DB:
+    # Most monitors carry the sound before the output's own volume, some after
+    # it.  Below 100%, at the 0 dB of speakers that amplify, either is right.
+    standing = sink_volume_values(sinks, sink_name) or [BASE_VOLUME]
+    own_volume = 60.0 * math.log10(max(1, min(standing)) / BASE_VOLUME)
+    if min(abs(difference), abs(difference - own_volume)) > PLAYBACK_TOLERANCE_DB:
+        difference = min(difference, difference - own_volume, key=abs)
         raise ValueError(
             f"The test sound reached the speakers {abs(difference):.1f} dB too "
             f"{'loud' if difference > 0 else 'quiet'}, so nothing was measured. "
@@ -3061,7 +3243,13 @@ def speakers_output_levels(sink_name):
 
 
 def refuse_playing_speakers(sink_names):
-    """Stop before the first probe when the speakers are already playing something."""
+    """Stop before the first probe when the speakers are already playing something.
+
+    Asked twice in a measurement that changes the volume: before the volume
+    goes up, and again before the first probe.  An output whose monitor
+    follows its volume hides quiet music at a low volume the first time, and
+    music can start in between.
+    """
     for name in dict.fromkeys(name for name in sink_names if name):
         levels = speakers_output_levels(name)
         if not levels:
@@ -3149,10 +3337,13 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
         search["microphone_gain_reasons"] = list(gain.reasons)
         best = max((float(item.get("prominence_db", 0.0)) for item in search.get("attempts") or [{}]),
                    default=0.0)
-        if (first["status"] == "background-too-loud" and search["status"] not in LEVEL_SEARCH_ABORT_STATUSES
-                and best < MIC_GAIN_MINIMUM_PROMINENCE_DB):
+        if first["status"] == "background-too-loud" and (
+                search["status"] == "no-signal"
+                or search["status"] not in LEVEL_SEARCH_ABORT_STATUSES and best < MIC_GAIN_MINIMUM_PROMINENCE_DB):
             # Turning the microphone down quietens any room on paper.  If the
-            # probe still barely stands out, it was the room after all.
+            # probe still barely stands out, or is lost altogether, it was the
+            # room after all: not a speaker to unmute, or another microphone
+            # to try.
             search = dict(first, microphone_gain_db=gain.gain_db)
     if search["status"] in LEVEL_SEARCH_ABORT_STATUSES:
         warnings, guidance = level_search_advice(search)
@@ -3197,7 +3388,7 @@ def raise_microphone_first(gain, run_probe, quiet_level):
         too_loud = probe["clipped_samples"] or probe["background_rms_dbfs"] > policy.maximum_background_dbfs
         if too_loud:
             missing = -MIC_GAIN_STEP_DB
-        elif probe["prominence_db"] >= policy.minimum_prominence_db:
+        elif probe["prominence_db"] >= policy.minimum_prominence_db and probe.get("tonal_blocks", 1):
             # The tone itself, not a door or a key that was louder than it.
             tone = probe.get("tonal_peak_dbfs", probe["peak_dbfs"])
             missing = target - tone
@@ -4311,8 +4502,30 @@ def shelf_at_volume(fit, volume_db):
 
 def measure_check(profile):
     """Check the calibration from the same base volume as every measurement."""
+    refuse_unready_check(profile)
     with speakers_at_base([listening_sink(profile), VIRTUAL_SINK]):
         return _measure_check(profile)
+
+
+def refuse_unready_check(profile):
+    """What a check needs, asked before a volume is touched or a sound is made."""
+    if not service_active():
+        raise SystemExit("The tuning is not running; switch the calibration on first.")
+    if graph_kind() != "calibrator" or running_target() != profile["speaker"]["name"]:
+        raise SystemExit("Switch back to this calibration on its original speakers before checking.")
+    if compare_state()["bypass"]:
+        raise SystemExit(
+            "The calibration is switched off, so a check would measure the plain "
+            "speakers. Switch it on and try again."
+        )
+    if not any(item.get("name") == VIRTUAL_SINK for item in pactl_json("sinks")):
+        raise SystemExit("The calibrated output is not present; switch the calibration on first.")
+    mic = profile["microphone"]
+    if not any(item["name"] == mic["name"] for item in microphones()):
+        raise SystemExit(
+            "The check needs the microphone this calibration was made with "
+            f"({label(mic)}), and it is not connected."
+        )
 
 
 def _measure_check(profile):
@@ -4325,24 +4538,7 @@ def _measure_check(profile):
     """
     load_dsp()
     volume = sink_volume_db(listening_sink(profile))
-    if not service_active():
-        raise SystemExit("The tuning is not running; switch the calibration on first.")
-    if graph_kind() != "calibrator" or running_target() != profile["speaker"]["name"]:
-        raise SystemExit("Switch back to this calibration on its original speakers before checking.")
-    if compare_state()["bypass"]:
-        raise SystemExit(
-            "The calibration is switched off, so a check would measure the plain "
-            "speakers. Switch it on and try again."
-        )
-    if not any(item.get("name") == VIRTUAL_SINK for item in pactl_json("sinks")):
-        raise SystemExit("The calibrated output is not present; switch the calibration on first.")
-
     mic = profile["microphone"]
-    if not any(item["name"] == mic["name"] for item in microphones()):
-        raise SystemExit(
-            "The check needs the microphone this calibration was made with "
-            f"({label(mic)}), and it is not connected."
-        )
     channel = parse_channel_selection(mic.get("channel", 0))
     calibration_file = mic.get("calibration_file")
     # The one measurement that is deliberately made through the correction,
@@ -6378,6 +6574,9 @@ def main():
     if SPEAKER_VOLUME_STATE.exists():
         # And the same for the speakers' volume.
         restore_speaker_volume()
+    if OWED_VOLUME_STATE.exists():
+        # A device that was pulled out during a measurement may be back.
+        restore_owed_volumes()
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command")
     for name in ("wizard", "status", "status-json", "status-cache-json",

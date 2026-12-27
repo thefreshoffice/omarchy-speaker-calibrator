@@ -175,6 +175,7 @@ class SpeakerMatrixTests(unittest.TestCase):
                                "volume": {str(i): {"value": value} for i, value in enumerate(volume["now"])}}]
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(calibrate.time, "sleep"), \
              mock.patch.multiple(calibrate, DATA=Path(folder), pactl_json=sinks, run=run_command,
+                                 refuse_playing_speakers=lambda names: None,
                                  SPEAKER_VOLUME_STATE=Path(folder) / "speaker-volume-restore.json"):
             with calibrate.speakers_at_base([self.NAME]):
                 during = volume["now"][0]
