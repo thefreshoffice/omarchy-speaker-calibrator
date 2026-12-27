@@ -1,23 +1,16 @@
 # Omarchy Speaker Calibrator
 
-**Measure your speakers with a microphone. Get them to sound the way they
-should. In about thirty seconds, from the Omarchy bar.**
+![Speaker Calibrator 1.4. Tune it. Prove it. Auto mic levels, optional three-position EQ and a calibration score.](preview.png)
 
-![Speaker Calibrator: make every laptop sound great, like a MacBook](preview.png)
+Tune your laptop speakers from the Omarchy bar. The calibrator sets the mic
+level, measures each speaker and applies a custom PipeWire equalizer. A
+single-position measurement takes about 30 seconds.
 
-Laptop speakers have peaks and dips of ten decibels or more, and no two
-machines are wrong in the same way. This measures yours with a microphone you
-already own, works out what to subtract, and installs a PipeWire filter that
-does it.
+**New in 1.4** · [Check your score](#checking-the-result), try
+[three positions](#measuring-one-or-three-positions) with an external mic,
+or let a second measurement verify a proposed improvement.
 
 ## Install
-
-To test the working copy on another Omarchy laptop, run
-`bash tools/build-slimbook-kit.sh` in this checkout. Copy the resulting
-`../slimbook-speaker-test.tar.gz` and follow the
-[Slimbook test guide](docs/slimbook-test.md). The kit includes a local
-installer and a report script for comparing the built-in and USB mics.
-The Git command below installs the published version.
 
 ```bash
 omarchy plugin add https://github.com/thefreshoffice/omarchy-speaker-calibrator.git --enable
@@ -41,6 +34,14 @@ The Python extensions come from Arch so the package manager keeps their
 compiled libraries compatible with Python. The plugin runs without a private
 Python environment. Omarchy's Git plugin installer has no package dependency
 step of its own.
+
+### Test this branch on another laptop
+
+The install command above follows the default branch. To test a local
+checkout, run `bash tools/build-slimbook-kit.sh` in the repository and copy
+`../slimbook-speaker-test.tar.gz` to the other laptop. The
+[Slimbook guide](docs/slimbook-test.md) covers setup, comparing the built-in
+and USB mics, and restoring normal playback.
 
 ### MacBook10,1 audio setup
 
@@ -86,12 +87,20 @@ asahi-audio update replaces it.
    already selected. Pick another microphone and the panel keeps that choice;
    once a calibration is installed it starts from the devices that one was
    made with, whenever they are connected.
-3. **Be quiet for about thirty seconds.** You will hear six sweeps: three per
-   speaker.
+3. **Stay quiet for about thirty seconds.** Short probes set the mic level
+   before three sweeps play through each speaker.
 4. **Listen.** If the measurement passes its quality checks it plays right
    away and goes to the top of the **Calibrations** list. The one you had
    before is right under it: click it to hear it again, and click the new one
    to come back.
+5. **Check this calibration.** Leave the mic in place and the volume unchanged.
+   A conclusive check shows a score out of 100 and the change in target error.
+
+![Speaker Calibrator showing a checked result, sharing, five sound switches and the equalizer](screenshot.png)
+
+*Example from a Framework Laptop 12 with a USB mic. The 84/100 score describes
+this calibration. Of the usable frequency points, 42% met the confidence
+threshold for boosting.*
 
 When a WirePlumber smart filter feeds the selected output, the panel names it
 above **Calibrate speakers**. A sweep aimed at the speakers can still go
@@ -112,8 +121,6 @@ disk. The pin keeps one past the last
 ten, and the bin deletes one that is not playing. Deep bass and the loudness
 compensation are switches of this machine, so they stay as they are when you
 switch.
-
-![The panel: four switches, the equalizer, and the calibrate button](screenshot.png)
 
 Middle-click the bar icon to re-scan for devices. If a measurement fails a
 quality gate it is kept for diagnosis but never installed, so a bad
