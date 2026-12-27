@@ -144,7 +144,7 @@ class MicrophoneGainTests(GainTestCase):
         self.pipewire.base = 13076
         gain, played, during = self.raised(-41.0)
         self.assertEqual(gain.gain_db, 23)              # -18 dBFS at the quiet level is -6 at the usual one
-        self.assertEqual(played, [(-24.0, 0)])          # and the speakers played nothing louder for it
+        self.assertEqual(played, [(-24.0, 0), (-24.0, 23)])     # listened to again, and nothing louder played
         self.assertEqual(during[0], during[1])
         self.assertEqual(self.pipewire.values, [65536, 65536])
 
@@ -162,7 +162,7 @@ class MicrophoneGainTests(GainTestCase):
         self.pipewire.base = 13076
         gain, played, _ = self.raised(-90.0, prominence=1.0)
         self.assertEqual(gain.gain_db, 42)
-        self.assertEqual([at for _, at in played], [0, 12, 24, 36])
+        self.assertEqual([at for _, at in played], [0, 12, 24, 36, 42])
 
     def test_a_microphone_without_hardware_gain_gets_no_extra_probe(self):
         self.pipewire.base = 65536

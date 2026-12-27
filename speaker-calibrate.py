@@ -2676,25 +2676,34 @@ def source_volume_values(mic_name):
     return None
 
 
-def source_base_volume(mic_name):
-    """The source volume at which its hardware adds no gain, as a raw integer.
+def device_base_volume(items, name):
+    """The volume at which this device's hardware adds no gain, as a raw integer.
 
-    PipeWire calls the top of a microphone's range 100% and 0 dB, whatever
+    PipeWire calls the top of a device's range 100% and 0 dB, whatever
     amplification that is: +16 dB on one USB microphone, +42 dB on a laptop's
     own.  Its base volume is where the hardware itself stands at 0 dB, which
     is the same starting point on every machine.  Without one, 100% is all
     there is.
     """
+    item = next((item for item in items if item.get("name") == name), None) or {}
+    base = item.get("base_volume")
+    value = base.get("value") if isinstance(base, dict) else None
+    if isinstance(value, int) and not isinstance(value, bool) and 0 < value < BASE_VOLUME:
+        return value
+    return BASE_VOLUME
+
+
+def source_base_volume(mic_name):
     try:
-        sources = pactl_json("sources")
+        return device_base_volume(pactl_json("sources"), mic_name)
     except (subprocess.CalledProcessError, ValueError, OSError):
         return BASE_VOLUME
-    for item in sources:
-        base = item.get("base_volume") if item.get("name") == mic_name else None
-        value = base.get("value") if isinstance(base, dict) else None
-        if isinstance(value, int) and not isinstance(value, bool) and 0 < value < BASE_VOLUME:
-            return value
-    return BASE_VOLUME
+
+
+def volume_near(values, wanted, decibels):
+    """Whether a device stands at a volume, give or take the step its hardware can make."""
+    return bool(values) and all(
+        value > 0 and abs(60.0 * math.log10(value / wanted)) <= decibels for value in values)
 
 
 def restore_microphone_volume(*, own=False):
@@ -2772,14 +2781,15 @@ class MicrophoneGain:
         run(["pactl", "set-source-volume", self.mic_name, *(str(self._base) for _ in values)],
             check=False, capture=True)
         time.sleep(0.4)
-        # A hardware control can round to its nearest step.
-        if any(abs(value - self._base) > self._base * 0.02 for value in source_volume_values(self.mic_name) or [0]):
-            raise ValueError("Could not set the microphone to its base level. Check the input and retry.")
+        if not volume_near(source_volume_values(self.mic_name), self._base, MIC_GAIN_RAISE_MINIMUM_DB):
+            # A level that cannot be moved is always the same one, which is
+            # what the base is for.  The speakers then do all the adjusting.
+            self.headroom_db = 0
 
     def raise_by(self, decibels):
-        """Add input gain, up to the most this microphone has; False when nothing changed."""
-        step = min(int(decibels), self.headroom_db - self.raised_db)
-        if step <= 0 or (not self._recorded and not self._remember(source_volume_values(self.mic_name))):
+        """Add input gain, or take some of it back, between the base and the most this microphone has."""
+        step = max(-self.raised_db, min(int(decibels), self.headroom_db - self.raised_db))
+        if step == 0 or (not self._recorded and not self._remember(source_volume_values(self.mic_name))):
             return False
         total = self.raised_db + step
         value = BASE_VOLUME if total >= self.headroom_db else round(self._base * 10 ** (total / 60.0))
@@ -2827,6 +2837,19 @@ BASE_VOLUME = 65536
 SPEAKER_VOLUME_STATE = DATA / "speaker-volume-restore.json"
 
 
+# What a volume control may be off by and still count as untouched.
+VOLUME_STEP_DB = 1.0
+# An output that amplifies above its own 0 dB starts there instead of at 100%.
+# More than this is a table that cannot be right for a speaker.
+SPEAKER_AMPLIFICATION_LIMIT_DB = 12.0
+
+
+def sink_base_volume(items, name):
+    """The speakers' own 0 dB, which is 100% unless the hardware goes above it."""
+    return max(device_base_volume(items, name),
+               round(BASE_VOLUME * 10 ** (-SPEAKER_AMPLIFICATION_LIMIT_DB / 60.0)))
+
+
 def sink_volume_values(items, name):
     """The sink's per-channel volume as raw integers, or None."""
     item = next((item for item in items if item.get("name") == name), None)
@@ -2865,7 +2888,7 @@ def restore_speaker_volume(*, own=False):
             continue
         current = sink_volume_values(sinks, name)
         # Turned by hand in the meantime: that choice is newer than the record.
-        if current is not None and any(value != BASE_VOLUME for value in current):
+        if current is not None and not volume_near(current, sink_base_volume(sinks, name), VOLUME_STEP_DB):
             continue
         done = set_sink_volume(name, values) and done
     with contextlib.suppress(OSError):
@@ -2897,12 +2920,13 @@ def speakers_at_base(sink_names):
         values = sink_volume_values(sinks, checked_sink_name(name))
         if values is None:
             raise ValueError("Cannot read the speaker volume, so nothing was played. Check the output and retry.")
-        if any(value != BASE_VOLUME for value in values):
+        if not volume_near(values, sink_base_volume(sinks, name), 0.1):
             changed[name] = values
 
     def at_base():
         now = pactl_json("sinks")
-        return all(set(sink_volume_values(now, name) or [0]) == {BASE_VOLUME} for name in names)
+        return all(volume_near(sink_volume_values(now, name), sink_base_volume(sinks, name), VOLUME_STEP_DB)
+                   for name in names)
 
     try:
         if changed:
@@ -2910,7 +2934,7 @@ def speakers_at_base(sink_names):
             write_atomic(SPEAKER_VOLUME_STATE, json.dumps({"pid": os.getpid(), "sinks": changed}) + "\n")
             measurement_progress("Setting the speakers to their base volume…")
             for name, values in changed.items():
-                set_sink_volume(name, [BASE_VOLUME] * len(values))
+                set_sink_volume(name, [sink_base_volume(sinks, name)] * len(values))
             time.sleep(0.3)
             if not at_base():
                 raise ValueError("Could not set the speakers to their base volume. Check the output and retry.")
@@ -3098,9 +3122,12 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
         measurement_progress(f"Setting microphone level · probe peak {probe['peak_dbfs']:.1f} dBFS")
         return probe
 
+    # The last probe that set the microphone's gain is the search's first one.
+    played = []
+
     def run_search():
         found = search_measurement_level(
-            run_probe,
+            lambda level: played.pop() if played else run_probe(level),
             start_level_dbfs=default_level + LEVEL_SEARCH_START_OFFSET_DB,
             bounds=(
                 default_level + LEVEL_SEARCH_BOUNDS_DB[0],
@@ -3111,8 +3138,11 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
         found["default_level_dbfs"] = default_level
         return found
 
+    start_level = default_level + LEVEL_SEARCH_START_OFFSET_DB
     if gain is not None:
-        raise_microphone_first(gain, run_probe, default_level + LEVEL_SEARCH_START_OFFSET_DB)
+        heard = raise_microphone_first(gain, run_probe, start_level)
+        if heard is not None:
+            played.append(heard)
     search = run_search()
     first = search
     while gain is not None:
@@ -3162,24 +3192,36 @@ def raise_microphone_first(gain, run_probe, quiet_level):
 
     Aimed so that a sweep at the usual level lands on the search's target:
     the speakers then only have to play louder than usual for a microphone
-    whose own gain is not enough.
+    whose own gain is not enough.  What a control says it adds is not always
+    what it adds (one USB microphone moved 32 dB for 16), so the result is
+    listened to.  Returns the last probe when the gain has not moved since.
     """
     if not gain.headroom_db:
-        return
+        return None
     policy = LevelSearchPolicy()
     target = policy.target_peak_dbfs + LEVEL_SEARCH_START_OFFSET_DB
-    while gain.raised_db < gain.headroom_db:
+    settled, earlier = False, None
+    while not settled:
         probe = run_probe(quiet_level)
-        if probe["clipped_samples"] or probe["background_rms_dbfs"] > policy.maximum_background_dbfs:
-            return
-        heard = probe["prominence_db"] >= policy.minimum_prominence_db
-        # The tone itself, not a door or a key that was louder than it.
-        missing = target - probe.get("tonal_peak_dbfs", probe["peak_dbfs"]) if heard else MIC_GAIN_STEP_DB
-        if missing < MIC_GAIN_RAISE_MINIMUM_DB or not gain.raise_by(missing):
-            return
+        too_loud = probe["clipped_samples"] or probe["background_rms_dbfs"] > policy.maximum_background_dbfs
+        if too_loud:
+            missing = -MIC_GAIN_STEP_DB
+        elif probe["prominence_db"] >= policy.minimum_prominence_db:
+            # The tone itself, not a door or a key that was louder than it.
+            tone = probe.get("tonal_peak_dbfs", probe["peak_dbfs"])
+            missing = target - tone
+            if earlier and gain.gain_db != earlier[0]:
+                # What a step really did, once two of them have been heard.
+                missing /= min(4.0, max(0.5, (tone - earlier[1]) / (gain.gain_db - earlier[0])))
+            earlier = (gain.gain_db, tone)
+        else:
+            missing = MIC_GAIN_STEP_DB
+        if -2 * MIC_GAIN_RAISE_MINIMUM_DB < missing < MIC_GAIN_RAISE_MINIMUM_DB or not gain.raise_by(missing):
+            return None if too_loud else probe
         measurement_progress(f"Setting microphone gain · {gain.gain_db:+d} dB")
-        if heard:
-            return
+        # Taken back once, it is not raised again: up and down has no end.
+        settled = missing < 0
+    return None
 
 
 def capture_measurement(sink_name, mic_name, *args, **kwargs):

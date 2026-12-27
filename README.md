@@ -221,8 +221,8 @@ headphones, unplug them and start again. Keep them unplugged while measuring,
 as switching ports cannot stop a sweep already playing.
 
 **Every measurement starts from the same point**, a recalibration and a check
-as much as the first run. The speakers go to 0 dB (100%) with left and right
-equal, the microphone's own hardware to 0 dB, and the volume the system
+as much as the first run. The speakers go to their hardware's 0 dB, which is
+100% unless the output can amplify above it, with left and right equal, the microphone's own hardware to 0 dB, and the volume the system
 remembers for the playback tool is ignored. A calibration also flattens the running filter. A
 muted output, or one at zero, is refused instead of opened up. Your own
 volumes come back when the measurement ends, pass or fail, and after a run
@@ -242,7 +242,8 @@ What the desktop shows as 100% is the most a microphone can amplify, +16 dB on
 one USB microphone and +42 dB on a laptop's own. So a measurement starts where
 the hardware adds nothing, and raises the microphone first, on quiet probes.
 The speakers only play louder than usual when the microphone's own gain is not
-enough. A microphone that reports no such point starts at 100%.
+enough. A microphone that reports no such point, or whose level cannot be
+changed, is measured at the one level it has.
 
 A microphone at full gain can hear its own preamplifier's hiss and the rumble
 below the measured band as a loud room, and clip on the quietest probe. When
