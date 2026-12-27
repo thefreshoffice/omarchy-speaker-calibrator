@@ -1700,7 +1700,7 @@ Panel {
               highlighted: root.checked || asking
               width: parent.width
               icon: "󰖟"
-              label: service.busy && service.phase === "share" ? "Sharing…"
+              label: service.busy && service.phase === "share" ? (service.shareUploading ? "Sharing…" : "Checking the account…")
                 : asking && root.shareFromStep
                   ? root.shareAgreeLabel()
                   : "Share with everyone"
@@ -2513,7 +2513,7 @@ Panel {
                 icon: "󰖟"
                 readonly property string sharedUrl: String((service.registry || {}).shared_url || "")
                 readonly property bool asking: service.shareStatus !== null && service.shareStatus.state === "confirm"
-                label: service.busy && service.phase === "share" ? "Sharing…"
+                label: service.busy && service.phase === "share" ? (service.shareUploading ? "Sharing…" : "Checking the account…")
                   : sharedUrl !== "" ? "Shared with everyone  ·  open its page"
                   : asking && !root.shareFromStep
                     ? root.shareAgreeLabel()

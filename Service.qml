@@ -202,7 +202,13 @@ Item {
     start("registry", ["registry-lookup-json", "--quiet"].concat(refresh ? ["--refresh"] : []))
   }
   function registryLoad(identifier) { start("registryload", ["registry-load-json", "--id", String(identifier)]) }
+  // When the question was put.  A second click that was already on its way
+  // when it appeared is not an answer to it.
+  property double shareAskedAt: 0
+  property bool shareUploading: false
   function share(confirmed) {
+    if (confirmed && Date.now() - shareAskedAt < 1000) return
+    shareUploading = confirmed === true
     // Agreeing is to the account that was shown, so it goes along and is held to it.
     var account = shareStatus ? String(shareStatus.account || "") : ""
     start("share", ["share-json"].concat(confirmed ? ["--confirmed"] : [],
@@ -310,7 +316,7 @@ Item {
     onTriggered: {
       if (--remaining <= 0) {
         stop()
-        root.message = "Reopen the panel after completing package setup."
+        if (!root.busy) root.message = "Reopen the panel after completing package setup."
       } else if (!root.busy) root.refreshStatus()
     }
   }
@@ -578,7 +584,8 @@ Item {
           root.message = trial.message || ""
           Qt.callLater(root.refreshStatus)
         } else if (root.phase === "registry") {
-          root.registry = Object.assign({}, root.registry, JSON.parse(raw))
+          // An answer that came through is not unreachable, whatever the last one was.
+          root.registry = Object.assign({}, root.registry, { unreachable: undefined }, JSON.parse(raw))
         } else if (root.phase === "registryload") {
           var fetched = JSON.parse(raw)
           if (fetched.profile && fetched.profile.installed)
@@ -590,6 +597,7 @@ Item {
           root.shareStatus = pressed
           root._shareFor = String((root.status.profile || {}).created_at || "")
           root.shareNote = pressed.state === "confirm" ? "" : String(pressed.message || "")
+          if (pressed.state === "confirm") root.shareAskedAt = Date.now()
           if (pressed.state === "uploaded") {
             root.registry = Object.assign({}, root.registry, { shared_url: pressed.url })
             root.message = "Shared with everyone"

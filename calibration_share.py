@@ -197,6 +197,11 @@ def _profile_fields(source, verification, fallback_version=None):
                       if isinstance(key, str) and key not in FIT_DROPPED}
     measurement = source.get("measurement") if isinstance(source.get("measurement"), dict) else {}
     profile["measurement"] = {key: _numbers_only(measurement[key]) for key in MEASUREMENT_KEPT if key in measurement}
+    through = profile["measurement"].get("measured_through")
+    if isinstance(through, dict) and not (
+            isinstance(through.get("sink"), str) and PUBLIC_SPEAKER.fullmatch(through["sink"])):
+        # The same name as the speaker's, under another key.
+        through["sink"] = None
 
     public = {"microphone_kind": microphone_kind(profile["microphone"])}
     if isinstance(verification, dict) and verification.get("usable") is not False:
