@@ -2644,6 +2644,10 @@ MIC_GAIN_RAISE_MINIMUM_DB = 3
 # same machine can end up in how loud they play: a sweep 3 dB louder measured
 # 3.6 dB more bass distortion on a Slimbook and halved its bass lift.
 MIC_GAIN_AIM_TOLERANCE_DB = 1.5
+# Aimed this far under the search's own target, so that what the tolerance
+# leaves never asks the sweep to play quieter than usual: the search then
+# takes the usual level itself.
+MIC_GAIN_AIM_UNDER_DB = 1.0
 # Probes spent on it at most; the level search takes it from wherever that is.
 MIC_GAIN_AIM_PROBES = 6
 # A peak that moves by less than this share of a gain step is not the
@@ -3323,6 +3327,7 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
                 default_level + LEVEL_SEARCH_BOUNDS_DB[1],
             ),
             attempts=LEVEL_SEARCH_ATTEMPTS,
+            usual_level_dbfs=default_level,
         )
         found["default_level_dbfs"] = default_level
         return found
@@ -3398,7 +3403,7 @@ def raise_microphone_first(gain, run_probe, quiet_level):
     if not gain.headroom_db:
         return None
     policy = LevelSearchPolicy()
-    target = policy.target_peak_dbfs + LEVEL_SEARCH_START_OFFSET_DB
+    target = policy.target_peak_dbfs + LEVEL_SEARCH_START_OFFSET_DB - MIC_GAIN_AIM_UNDER_DB
     earlier = None
     for _ in range(MIC_GAIN_AIM_PROBES):
         probe = run_probe(quiet_level)

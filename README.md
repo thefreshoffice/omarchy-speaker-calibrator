@@ -245,9 +245,9 @@ What the desktop shows as 100% is the most a microphone can amplify, +16 dB on
 one USB microphone and +42 dB on a laptop's own. So a measurement starts where
 the hardware adds nothing, and raises the microphone first, on quiet probes.
 The speakers only play louder than usual when the microphone's own gain is not
-enough. The gain is set to within 1.5 dB of its aim, so every measurement of a
-machine plays its sweeps at about the same level: a sweep 3 dB louder measures
-more bass distortion and gets less bass lift. A microphone that reports no such point, or whose level cannot be
+enough. The gain is set to within 1.5 dB of its aim, and the sweeps then play
+at the usual level itself, so every measurement of a machine plays the same
+sweep: one 3 dB louder measures more bass distortion and gets less bass lift. A microphone that reports no such point, or whose level cannot be
 changed, is measured at the one level it has.
 
 A microphone at full gain can hear its own preamplifier's hiss and the rumble

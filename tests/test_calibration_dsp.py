@@ -601,6 +601,33 @@ class LevelSearchTests(unittest.TestCase):
             }
         return run_probe
 
+    def test_a_level_next_to_the_usual_one_becomes_the_usual_one(self):
+        usual = -12.0
+        for peak_at_quiet, chosen in ((-18.0, -12.0), (-19.4, -12.0), (-20.5, -12.0), (-17.5, -12.0),
+                                      (-16.9, -13.1),     # would play 1.1 dB hotter than proposed
+                                      (-21.0, -9.0)):     # too far off: the microphone needs it louder
+            probe = {"peak_dbfs": peak_at_quiet, "prominence_db": 20.0, "clipped_samples": 0,
+                     "background_rms_dbfs": -60.0}
+            plan = plan_probe_level(-24.0, probe, (-36.0, -6.0), usual_level_dbfs=usual)
+            self.assertAlmostEqual(plan["level_dbfs"], chosen, places=6, msg=peak_at_quiet)
+            self.assertAlmostEqual(plan_probe_level(-24.0, probe, (-36.0, -6.0))["level_dbfs"],
+                                   -24.0 + (-6.0 - peak_at_quiet), places=6)
+
+    def test_the_usual_level_is_not_taken_above_a_level_that_clipped(self):
+        probe = {"peak_dbfs": -17.0, "prominence_db": 20.0, "clipped_samples": 0, "background_rms_dbfs": -60.0}
+        plan = plan_probe_level(-24.0, probe, (-36.0, -14.0), usual_level_dbfs=-12.0)
+        self.assertAlmostEqual(plan["level_dbfs"], -14.0)
+
+    def test_two_runs_a_decibel_apart_play_the_same_sweep(self):
+        # Microphone gains that came out 1.2 dB apart, as two runs on one laptop do.
+        chosen = []
+        for gain in (4.2, 5.4):
+            search = search_measurement_level(
+                self.fake_microphone(gain), start_level_dbfs=-24.0, bounds=(-36.0, -6.0), usual_level_dbfs=-12.0)
+            self.assertEqual(search["status"], "converged")
+            chosen.append(search["selected_level_dbfs"])
+        self.assertEqual(chosen, [-12.0, -12.0])
+
     def test_search_lands_on_target_in_two_probes(self):
         search = search_measurement_level(
             self.fake_microphone(8.0), start_level_dbfs=-24.0, bounds=(-36.0, -6.0)

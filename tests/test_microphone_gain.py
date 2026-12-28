@@ -147,8 +147,8 @@ class MicrophoneGainTests(GainTestCase):
     def test_the_microphone_is_raised_as_far_as_it_needs_on_quiet_probes(self):
         self.pipewire.base = 13076
         gain, played, during = self.raised(-41.0)
-        self.assertEqual(gain.gain_db, 23)              # -18 dBFS at the quiet level is -6 at the usual one
-        self.assertEqual(played, [(-24.0, 0), (-24.0, 23)])     # listened to again, and nothing louder played
+        self.assertEqual(gain.gain_db, 22)              # -19 dBFS at the quiet level is -7 at the usual one
+        self.assertEqual(played, [(-24.0, 0), (-24.0, 22)])     # listened to again, and nothing louder played
         self.assertEqual(during[0], during[1])
         self.assertEqual(self.pipewire.values, [65536, 65536])
 
@@ -163,8 +163,8 @@ class MicrophoneGainTests(GainTestCase):
         # and it is that peak the search then puts on its target.
         self.pipewire.base = 13076
         gain, played, _ = self.raised(-41.0, noise=13.0)
-        self.assertEqual(gain.gain_db, 10)              # -41 + 13 + 10 is -18
-        self.assertEqual(played, [(-24.0, 0), (-24.0, 10)])
+        self.assertEqual(gain.gain_db, 9)               # -41 + 13 + 9 is -19
+        self.assertEqual(played, [(-24.0, 0), (-24.0, 9)])
 
     def test_the_same_recording_gives_the_same_gain_whether_its_peaks_count_as_tone_or_not(self):
         # Measured on a Slimbook: +20 dB for a calibration and +33 dB for the
@@ -183,7 +183,7 @@ class MicrophoneGainTests(GainTestCase):
                 speaker_calibrate.raise_microphone_first(gain, probe, -24.0)
                 found.append(gain.gain_db)
         self.assertLessEqual(abs(found[0] - found[1]), 1, found)
-        self.assertEqual(found[1], 21)
+        self.assertEqual(found[1], 20)
 
     def test_a_knock_in_one_probe_is_put_right_by_the_next(self):
         self.pipewire.base = 13076
@@ -198,7 +198,7 @@ class MicrophoneGainTests(GainTestCase):
         with mock.patch.object(speaker_calibrate, "LevelSearchPolicy", LevelSearchPolicy, create=True), \
              speaker_calibrate.microphone_gain_managed(MIC) as gain:
             speaker_calibrate.raise_microphone_first(gain, probe, -24.0)
-            self.assertEqual(gain.gain_db, 23)
+            self.assertEqual(gain.gain_db, 22)
 
     def test_the_gain_is_set_to_within_a_decibel_and_a_half_of_its_aim(self):
         # The control of this one adds 0.8 dB for every decibel asked: the
@@ -215,7 +215,7 @@ class MicrophoneGainTests(GainTestCase):
              speaker_calibrate.microphone_gain_managed(MIC) as gain:
             heard = speaker_calibrate.raise_microphone_first(gain, probe, -24.0)
             self.assertIsNotNone(heard)
-            self.assertLess(abs(heard["peak_dbfs"] + 18.0), 1.5)
+            self.assertLess(abs(heard["peak_dbfs"] + 19.0), 1.5)
 
     def test_a_gain_that_came_out_too_high_is_taken_back_once_and_left(self):
         self.pipewire.base = 13076
@@ -233,7 +233,7 @@ class MicrophoneGainTests(GainTestCase):
              speaker_calibrate.microphone_gain_managed(MIC) as gain:
             self.assertIsNone(speaker_calibrate.raise_microphone_first(gain, probe, -24.0))
             self.assertEqual(len(asked), 2)             # no third probe after the step down
-            self.assertLess(gain.gain_db, 23)
+            self.assertLess(gain.gain_db, 22)
 
     def test_a_control_that_does_nothing_ends_the_search(self):
         self.pipewire.base = 13076
@@ -364,7 +364,7 @@ class MicrophoneGainTests(GainTestCase):
 
     def test_a_tone_that_was_not_found_does_not_raise_what_is_already_loud_enough(self):
         # No tonal block, and clicks that still stood out: the tone then reads
-        # as -240 dBFS.  That is not 222 dB of gain missing, and with the
+        # as -240 dBFS.  That is not 221 dB of gain missing, and with the
         # recording already at its aim it is not a step of 12 dB either: one
         # such step took a real check from -14 to -2.8 dBFS.
         self.pipewire.base = 13076
@@ -378,7 +378,7 @@ class MicrophoneGainTests(GainTestCase):
         with mock.patch.object(speaker_calibrate, "LevelSearchPolicy", LevelSearchPolicy, create=True), \
              speaker_calibrate.microphone_gain_managed(MIC) as gain:
             speaker_calibrate.raise_microphone_first(gain, probe, -24.0)
-        self.assertEqual(steps, [0, 2])
+        self.assertEqual(steps, [0])
 
     def test_a_quiet_recording_without_a_tone_is_raised_by_what_its_peak_is_short(self):
         self.pipewire.base = 13076
@@ -393,7 +393,7 @@ class MicrophoneGainTests(GainTestCase):
         with mock.patch.object(speaker_calibrate, "LevelSearchPolicy", LevelSearchPolicy, create=True), \
              speaker_calibrate.microphone_gain_managed(MIC) as gain:
             speaker_calibrate.raise_microphone_first(gain, probe, -24.0)
-        self.assertEqual(steps, [0, 12])               # a step, and then the peak is where it should be
+        self.assertEqual(steps, [0, 11])               # what its peak was short, and no more
 
     def test_a_failed_measurement_keeps_its_own_message_when_the_microphone_is_there(self):
         with self.assertRaisesRegex(ValueError, "too loud"):

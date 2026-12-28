@@ -1415,6 +1415,13 @@ class LevelSearchPolicy:
     minimum_prominence_db: float = 6.0
     # Within this distance of the target the level is accepted as final.
     convergence_db: float = 1.5
+    # A level the search would choose this close to the usual one becomes the
+    # usual one: this far under it, this far over it.  Every measurement of a
+    # machine then plays the same sweep, and what a decibel or two of level
+    # does to its distortion does not differ from one run to the next.  Less
+    # room under than over, because playing louder than proposed is the side
+    # that can clip.
+    usual_level_window_db: tuple = (0.5, 2.5)
     # Backing off after clipping is deliberately coarse: once samples have
     # been flattened the true peak is unknown.
     clip_step_db: float = 12.0
@@ -1553,6 +1560,7 @@ def plan_probe_level(
     probe: dict,
     bounds: tuple[float, float],
     policy: LevelSearchPolicy = LevelSearchPolicy(),
+    usual_level_dbfs: float | None = None,
 ) -> dict:
     """Decide the next sweep level from one probe result."""
     low, high = float(bounds[0]), float(bounds[1])
@@ -1580,6 +1588,10 @@ def plan_probe_level(
     # single proportional step lands near the target; the next probe confirms.
     error = policy.target_peak_dbfs - float(probe["peak_dbfs"])
     proposed = float(np.clip(level_dbfs + error, low, high))
+    if usual_level_dbfs is not None and low <= usual_level_dbfs <= high:
+        under, over = policy.usual_level_window_db
+        if -under <= proposed - usual_level_dbfs <= over:
+            proposed = float(usual_level_dbfs)
     if abs(proposed - level_dbfs) <= policy.convergence_db:
         if error > policy.convergence_db and proposed >= high - 1e-9:
             status = "limited-by-maximum-level"
@@ -1610,6 +1622,7 @@ def search_measurement_level(
     bounds: tuple[float, float],
     policy: LevelSearchPolicy = LevelSearchPolicy(),
     attempts: int = 3,
+    usual_level_dbfs: float | None = None,
 ) -> dict:
     """Find a sweep level that lands the microphone peak near the target.
 
@@ -1627,7 +1640,7 @@ def search_measurement_level(
     plan = {"level_dbfs": level, "done": False, "status": "not-run"}
     for _ in range(max(1, int(attempts))):
         probe = run_probe(level)
-        plan = plan_probe_level(level, probe, (low, ceiling), policy)
+        plan = plan_probe_level(level, probe, (low, ceiling), policy, usual_level_dbfs)
         entry = {"level_dbfs": round(level, 2), **probe, "status": plan["status"]}
         if trace and not plan["done"] and not _peak_follows_level(trace[-1], entry, policy):
             plan = {
