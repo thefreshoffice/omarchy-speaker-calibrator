@@ -1000,6 +1000,19 @@ class RefinementTests(unittest.TestCase):
                        dict(frequency_hz=[800]), dict(verdict="inconclusive")):
             self.assertIsNone(compare_checks(old, dict(trial, **change)))
 
+    def test_checks_whose_sweeps_played_at_different_levels_are_not_compared(self):
+        # A Slimbook: one check at -13 dBFS, the next at -24 with 8 dB more
+        # microphone gain, and its noisier bass read as a regression.
+        old = dict(self.acoustic(self.error), level_search={"selected_level_dbfs": -13.0})
+        trial = self.acoustic(self.error * 0.6)
+        self.assertIsNone(compare_checks(old, dict(trial, level_search={"selected_level_dbfs": -24.0})))
+        self.assertIsNone(compare_checks(dict(trial, level_search={"selected_level_dbfs": -24.0}), old))
+        self.assertIsNone(compare_checks(old, dict(trial, level_search={"selected_level_dbfs": float("nan")})))
+        self.assertTrue(compare_checks(old, dict(trial, level_search={"selected_level_dbfs": -11.2}))["improved"])
+        # A check from before the level was kept is compared as it always was.
+        self.assertTrue(compare_checks(old, dict(trial, level_search={}))["improved"])
+        self.assertTrue(compare_checks(old, dict(trial, level_search={"selected_level_dbfs": True}))["improved"])
+
     def test_live_trial_restores_controls_and_only_commits_a_real_improvement(self):
         h = speaker_calibrate
         original = {"speaker": {"name": "alsa_output.test"}, "microphone": {"name": "mic"}}

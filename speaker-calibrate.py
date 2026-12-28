@@ -2639,6 +2639,16 @@ class NoSignal(ValueError):
 MIC_GAIN_STEP_DB = 12
 MIC_GAIN_STEPS = 3
 MIC_GAIN_RAISE_MINIMUM_DB = 3
+# How close to its aim the input gain is set.  What is left over, the sweep
+# level makes up for, so this is also how far apart two measurements of the
+# same machine can end up in how loud they play: a sweep 3 dB louder measured
+# 3.6 dB more bass distortion on a Slimbook and halved its bass lift.
+MIC_GAIN_AIM_TOLERANCE_DB = 1.5
+# Probes spent on it at most; the level search takes it from wherever that is.
+MIC_GAIN_AIM_PROBES = 6
+# A peak that moves by less than this share of a gain step is not the
+# microphone's to move: a click in the room, or a control that does nothing.
+MIC_GAIN_FOLLOWS_MINIMUM = 0.25
 MIC_GAIN_STATE = DATA / "microphone-volume-restore.json"
 # A device pulled out during a measurement comes back at the level the
 # measurement left it at, which for speakers is their loudest.  What could not
@@ -3374,35 +3384,53 @@ def raise_microphone_first(gain, run_probe, quiet_level):
 
     Aimed so that a sweep at the usual level lands on the search's target:
     the speakers then only have to play louder than usual for a microphone
-    whose own gain is not enough.  What a control says it adds is not always
-    what it adds (one USB microphone moved 32 dB for 16), so the result is
-    listened to.  Returns the last probe when the gain has not moved since.
+    whose own gain is not enough, and every measurement of a machine plays at
+    about the same level.  What a control says it adds is not always what it
+    adds (one USB microphone moved 32 dB for 16), so the result is listened
+    to.  Returns the last probe when the gain has not moved since.
+
+    Aimed with the peak the level search steers on.  The end of a sweep stands
+    some 13 dB above the rest of it in the recording, and whether those blocks
+    count as tone turns on a decibel of crest factor: aimed at the tonal peak,
+    the gain came out 13 dB apart from one run to the next, and a check then
+    played its sweeps 11 dB quieter than the check it was compared with.
     """
     if not gain.headroom_db:
         return None
     policy = LevelSearchPolicy()
     target = policy.target_peak_dbfs + LEVEL_SEARCH_START_OFFSET_DB
-    settled, earlier = False, None
-    while not settled:
+    earlier = None
+    for _ in range(MIC_GAIN_AIM_PROBES):
         probe = run_probe(quiet_level)
         too_loud = probe["clipped_samples"] or probe["background_rms_dbfs"] > policy.maximum_background_dbfs
         if too_loud:
             missing = -MIC_GAIN_STEP_DB
-        elif probe["prominence_db"] >= policy.minimum_prominence_db and probe.get("tonal_blocks", 1):
-            # The tone itself, not a door or a key that was louder than it.
-            tone = probe.get("tonal_peak_dbfs", probe["peak_dbfs"])
-            missing = target - tone
-            if earlier and gain.gain_db != earlier[0]:
+        elif probe["prominence_db"] >= policy.minimum_prominence_db:
+            # The louder of the two readings: neither may end above the aim.
+            loudest = probe["peak_dbfs"]
+            if probe.get("tonal_blocks", 1):
+                loudest = max(loudest, probe.get("tonal_peak_dbfs", loudest))
+            missing = target - loudest
+            if earlier and gain.gain_db > earlier[0]:
                 # What a step really did, once two of them have been heard.
-                missing /= min(4.0, max(0.5, (tone - earlier[1]) / (gain.gain_db - earlier[0])))
-            earlier = (gain.gain_db, tone)
+                change = loudest - earlier[1]
+                if change >= -MIC_GAIN_AIM_TOLERANCE_DB:
+                    followed = change / (gain.gain_db - earlier[0])
+                    if followed < MIC_GAIN_FOLLOWS_MINIMUM:
+                        return probe
+                    missing /= min(4.0, followed)
+                # Quieter after a step up: a knock was in the earlier probe,
+                # and this one is the microphone by itself.
+            earlier = (gain.gain_db, loudest)
         else:
-            missing = MIC_GAIN_STEP_DB
-        if -2 * MIC_GAIN_RAISE_MINIMUM_DB < missing < MIC_GAIN_RAISE_MINIMUM_DB or not gain.raise_by(missing):
+            # Nothing stands out yet: a step up, but not past what is already there.
+            missing = min(MIC_GAIN_STEP_DB, target - probe["peak_dbfs"])
+        if abs(missing) < MIC_GAIN_AIM_TOLERANCE_DB or not gain.raise_by(round(missing)):
             return None if too_loud else probe
         measurement_progress(f"Setting microphone gain · {gain.gain_db:+d} dB")
-        # Taken back once, it is not raised again: up and down has no end.
-        settled = missing < 0
+        if missing < 0:
+            # Taken back once, it is not raised again: up and down has no end.
+            break
     return None
 
 

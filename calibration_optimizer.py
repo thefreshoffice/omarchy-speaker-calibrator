@@ -425,6 +425,10 @@ def verification_report(
 # Require a margin over tiny changes in the aligned RMS. This is a selection
 # threshold, not a claim about the audibility of a given change.
 REFINEMENT_MIN_IMPROVEMENT_DB = 0.15
+# Two checks whose sweeps played further apart than this are not the same test:
+# the quieter one has that much less of the room's noise under it, and the
+# limiter and the speakers themselves answer differently.
+CHECK_LEVEL_MATCH_DB = 6.0
 
 
 def compare_checks(previous, trial):
@@ -437,6 +441,10 @@ def compare_checks(previous, trial):
             return None
     if previous.get("speaker_volume_db") is not None and trial.get("speaker_volume_db") is not None:
         if abs(previous["speaker_volume_db"] - trial["speaker_volume_db"]) > 0.5:
+            return None
+    played = [(check.get("level_search") or {}).get("selected_level_dbfs") for check in (previous, trial)]
+    if all(isinstance(level, (int, float)) and not isinstance(level, bool) for level in played):
+        if not abs(played[0] - played[1]) <= CHECK_LEVEL_MATCH_DB:
             return None
     grid = np.asarray(previous.get("frequency_hz", []), dtype=float)
     if grid.ndim != 1 or grid.size < 8 or not np.array_equal(grid, trial.get("frequency_hz")):

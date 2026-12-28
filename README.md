@@ -245,7 +245,9 @@ What the desktop shows as 100% is the most a microphone can amplify, +16 dB on
 one USB microphone and +42 dB on a laptop's own. So a measurement starts where
 the hardware adds nothing, and raises the microphone first, on quiet probes.
 The speakers only play louder than usual when the microphone's own gain is not
-enough. A microphone that reports no such point, or whose level cannot be
+enough. The gain is set to within 1.5 dB of its aim, so every measurement of a
+machine plays its sweeps at about the same level: a sweep 3 dB louder measures
+more bass distortion and gets less bass lift. A microphone that reports no such point, or whose level cannot be
 changed, is measured at the one level it has.
 
 A microphone at full gain can hear its own preamplifier's hiss and the rumble
@@ -308,7 +310,8 @@ For a new local calibration, the first comparable check can restore the
 previous passing calibration if the new one fails, target error rises by at
 least 0.15 dB, or a broad band worsens by more than 0.5 dB. Both profiles
 stay in the library. This requires matching equipment, position mode and
-fit settings, recorded playback levels within 0.5 dB and at least 80% overlap
+fit settings, recorded playback levels within 0.5 dB, sweeps that played within
+6 dB of each other and at least 80% overlap
 of the larger set of usable frequencies. A different mic starts a new
 comparison. An inconclusive check leaves the calibration in place.
 
