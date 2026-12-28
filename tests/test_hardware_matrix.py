@@ -82,8 +82,10 @@ class HardwareMatrixTests(unittest.TestCase):
             playback_level_checked=lambda sink, level: calibrate.contextlib.nullcontext()))
         self.enterContext(mock.patch.object(calibrate.time, "sleep"))
 
-    def start(self, machine):
+    def start(self, machine, keys=None):
         self.machine, self.played = machine, []
+        # Which recordings somebody types during, and how loud that reads.
+        self.keys = dict(keys or {})
         self.volume = [round(FULL * machine.left_at)] * machine.channels
         self.random = np.random.default_rng(7)
 
@@ -120,6 +122,10 @@ class HardwareMatrixTests(unittest.TestCase):
             track += self.random.normal(0, 10 ** (-88 / 20), heard.size)
             if machine.pop:
                 track[:int(0.03 * calibrate.RATE)] += 0.25
+            if len(self.played) in self.keys:
+                first = silent[0].size + int(0.12 * calibrate.RATE)
+                for stroke in range(3):
+                    track[first + stroke * int(0.09 * calibrate.RATE)] += 10 ** (self.keys[len(self.played)] / 20)
             tracks.append(np.clip(track, -1, 32767 / 32768))
         with wave.open(str(recording), "wb") as target:
             target.setnchannels(channels)
@@ -149,6 +155,44 @@ class HardwareMatrixTests(unittest.TestCase):
                 self.assertGreater(found["selected_level_dbfs"], -20.0, found)      # clear of the room
                 if not at_maximum:      # the speakers are not asked for what the microphone still has
                     self.assertLessEqual(max(self.played), -12.0 + 4.0, found)
+
+    def found_on(self, machine, keys=None):
+        self.start(machine, keys)
+        with calibrate.microphone_gain_managed(machine.mic) as gain:
+            found = calibrate.find_measurement_level(machine.sink, machine.mic, "all", machine.channels, gain=gain)
+        return found, gain
+
+    def test_every_measurement_of_a_machine_plays_the_same_sweep(self):
+        # Whatever a probe happens to read: these are five runs with other noise in them.
+        runs = []
+        for seed in range(5):
+            self.start(MACHINES[0])
+            self.random = np.random.default_rng(seed)
+            with calibrate.microphone_gain_managed(self.machine.mic) as gain:
+                found = calibrate.find_measurement_level(self.machine.sink, self.machine.mic, "all", 2, gain=gain)
+            runs.append((found["selected_level_dbfs"], found["status"], gain.gain_db))
+        self.assertEqual({run[:2] for run in runs}, {(-12.0, "converged")}, runs)
+        gains = [run[2] for run in runs]
+        self.assertLessEqual(max(gains) - min(gains), 1, gains)
+
+    def test_typing_during_a_probe_does_not_change_what_the_speakers_play(self):
+        quiet, at_rest = self.found_on(MACHINES[0])
+        for label, keys in (("the first probe", {1: -31.0}), ("the probe that confirms the gain", {2: -11.0}),
+                            ("both", {1: -31.0, 2: -11.0})):
+            with self.subTest(label):
+                found, gain = self.found_on(MACHINES[0], keys)
+                self.assertEqual((found["selected_level_dbfs"], found["status"]), (-12.0, "converged"), found)
+                self.assertLessEqual(abs(gain.gain_db - at_rest.gain_db), 2, (gain.gain_db, at_rest.gain_db))
+                self.assertEqual(found["attempts"][-1]["clipped_samples"], 0)
+                # One short probe may have been louder on the way; the sweeps are not.
+                self.assertEqual(self.played[-1], -12.0, self.played)
+                self.assertLessEqual(len(self.played), 9, self.played)
+
+    def test_a_microphone_too_hot_at_its_own_0_dB_is_turned_down_and_searched_again(self):
+        found, gain = self.found_on(Machine("microphone that clips on the quietest probe", 40))
+        self.assertLess(found["microphone_gain_db"], 0, found)
+        self.assertEqual(found["attempts"][-1]["clipped_samples"], 0, found)
+        self.assertEqual(self.volume, [FULL, FULL])
 
     def test_where_the_user_left_the_input_makes_no_difference(self):
         results = []

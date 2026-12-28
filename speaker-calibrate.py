@@ -3346,15 +3346,15 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
         # The speakers only play louder than usual for a microphone that has
         # no gain left.  One that has, and still ended up there, was read too
         # loud while its gain was set: somebody typing is enough.
-        played = (search.get("attempts") or [{}])[-1]
+        last = (search.get("attempts") or [{}])[-1]
         if (gain is None or not gain.headroom_db or search["status"] in LEVEL_SEARCH_ABORT_STATUSES
                 or search["selected_level_dbfs"] - default_level < MIC_GAIN_AIM_TOLERANCE_DB
-                or played.get("clipped_samples") or "peak_dbfs" not in played
+                or last.get("clipped_samples") or "peak_dbfs" not in last
                 or search.get("target_peak_dbfs") is None):
             break
         # What the recording is short of at the usual level.
         short = (search["target_peak_dbfs"] - MIC_GAIN_AIM_UNDER_DB
-                 - (played["peak_dbfs"] + default_level - played["level_dbfs"]))
+                 - (last["peak_dbfs"] + default_level - last["level_dbfs"]))
         if short < MIC_GAIN_AIM_TOLERANCE_DB or not gain.raise_by(round(short)):
             break
         measurement_progress(f"Setting microphone gain · {gain.gain_db:+d} dB")
