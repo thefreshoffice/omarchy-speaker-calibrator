@@ -878,19 +878,25 @@ def harmonic_allowance(bands, low_hz, high_hz):
     return min(1.0, max(0.0, (-20.0 - worst) / 15.0))
 
 
-# The optional shelf is the listener's own choice, made to help small speakers.
-# It takes clearly audible distortion to reduce it: 10 percent starts, about 30
-# percent withholds it.  An unreadable band is not evidence of distortion.
+# The optional shelf is the listener's own choice, made to help small speakers,
+# so at ordinary volumes it always gives its whole lift.  A measurement plays
+# at the speakers' own 0 dB: the distortion it reads is their distortion at
+# full volume, and says nothing of the volumes below it.  So it decides only
+# what stays of the shelf at full volume, and it takes clearly audible
+# distortion to reduce that: 10 percent starts, about 30 percent leaves none.
+# An unreadable band is not evidence of distortion.
 SHELF_HARMONICS_FULL_DB = -20.0
 SHELF_HARMONICS_NONE_DB = -10.0
 # Near full volume the shelf eases back, but keeps part of its lift: laptop
-# speakers are often played there, and that is where they sound thin.
+# speakers are often played there, and that is where they sound thin.  At the
+# start of the taper the whole 3 dB shelf drives the speakers as hard as full
+# volume does without it.
 SHELF_TAPER_START_DB = -3.0
 SHELF_TAPER_FLOOR = 0.5
 
 
 def shelf_allowance(bands, corner_hz):
-    """Fraction of the optional bass shelf that the measured harmonics allow."""
+    """Fraction of the bass shelf's full-volume lift that the measured harmonics allow."""
     worst = max((value for name, value in bands.items()
                  if HARMONIC_BANDS[name][0] <= corner_hz), default=-120.0)
     span = SHELF_HARMONICS_NONE_DB - SHELF_HARMONICS_FULL_DB
@@ -1408,7 +1414,8 @@ def optimize_peq(
     evidence = measurement_evidence(measurement, frequencies, confidence, valid, internal_mic)
     bands = harmonic_bands(measurement.get("channels", []))
     shelf_corner = bass_shelf(safe_boost_floor, "full", highpass["frequency_hz"])["frequency_hz"]
-    bass_cap = round(BASS_SHELF_DB * shelf_allowance(bands, shelf_corner), 2)
+    bass_cap = BASS_SHELF_DB
+    taper_floor = round(SHELF_TAPER_FLOOR * shelf_allowance(bands, shelf_corner), 3)
     if evidence["linearity"] in ("compressed", "expanded"):
         bass_cap = 0.0
     boost_decisions = [
@@ -1682,7 +1689,7 @@ def optimize_peq(
         "measurement_evidence": evidence,
         "bass_protection": {"harmonic_bands_db": bands, "shelf_cap_db": bass_cap,
                             "taper_start_db": SHELF_TAPER_START_DB,
-                            "taper_floor": SHELF_TAPER_FLOOR},
+                            "taper_floor": taper_floor},
         "headroom_db": headroom_db,
         "boost_budget": boost_budget,
         "highpass": highpass,

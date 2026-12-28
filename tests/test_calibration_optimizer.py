@@ -156,10 +156,13 @@ class CalibrationOptimizerTests(unittest.TestCase):
         m = self.measurement(self.rolled_off(250))
         m["channels"][1]["harmonic_bands_db"] = {"bass": -15.0}
         result = optimize_peq(m, "neutral", internal_mic=False, bass="full")
-        self.assertEqual(result["bass_protection"]["shelf_cap_db"], 1.5)
+        # The shelf is the listener's own choice: distortion read at full
+        # volume leaves it whole, and only decides what stays of it there.
+        self.assertEqual(result["bass_protection"]["shelf_cap_db"], 3.0)
+        self.assertEqual(result["bass_protection"]["taper_floor"], 0.25)
         for name, variant in result["variants"].items():
             if name.startswith("full/"):
-                self.assertEqual(variant["bass_shelf"]["gain_db"], 1.5)
+                self.assertEqual(variant["bass_shelf"]["gain_db"], 3.0)
             else:
                 self.assertIsNone(variant["bass_shelf"])
         def allowed(center):
@@ -198,6 +201,31 @@ class CalibrationOptimizerTests(unittest.TestCase):
         gains = [speaker_calibrate.dynamic_bass_controls(fit, volume)["bs_l:Gain"]
                  for volume in (-20.0, -3.0, -1.5, 0.0)]
         self.assertEqual(gains, [3.0, 3.0, 2.25, 1.5])
+
+    def shelf_gains(self, harmonics, volumes=(-20.0, -3.0, -1.5, 0.0)):
+        measurement = self.measurement(self.rolled_off(250))
+        for channel in measurement["channels"]:
+            channel["harmonic_bands_db"] = dict(harmonics)
+        fit = optimize_peq(measurement, "neutral", internal_mic=True, bass="full")
+        return [speaker_calibrate.dynamic_bass_controls(fit, volume)["bs_l:Gain"] for volume in volumes]
+
+    def test_distortion_measured_at_full_volume_only_takes_lift_away_there(self):
+        # A Slimbook Executive 14, three calibrations in one afternoon: the
+        # same speakers read 16, 17 and 43 percent with the sweep at another
+        # level.  What you hear at an ordinary volume is the same 3 dB each time.
+        for low_mid, at_full_volume in ((-18.04, 1.206), (-15.46, 0.819), (-14.39, 0.659), (-7.3, 0.0)):
+            with self.subTest(low_mid):
+                gains = self.shelf_gains({"low_mid": low_mid, "mid": -32.5})
+                self.assertEqual(gains[:2], [3.0, 3.0])
+                self.assertAlmostEqual(gains[3], at_full_volume, places=2)
+                self.assertTrue(gains[3] <= gains[2] <= 3.0, gains)
+
+    def test_the_shelf_never_drives_distorting_speakers_harder_than_full_volume_does(self):
+        # Volume plus lift, in the band the shelf lifts: with nothing left at
+        # full volume it stays at or under what full volume plays without it.
+        volumes = (-6.0, -3.0, -2.0, -1.0, 0.0)
+        for volume, gain in zip(volumes, self.shelf_gains({"low_mid": -8.0}, volumes)):
+            self.assertLessEqual(volume + gain, 0.001, (volume, gain))
 
     def test_unreliable_capture_changes_the_trusted_fraction(self):
         m = self.measurement(self.rolled_off(250), uncertainty=3)

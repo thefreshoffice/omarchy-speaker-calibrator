@@ -247,7 +247,7 @@ the hardware adds nothing, and raises the microphone first, on quiet probes.
 The speakers only play louder than usual when the microphone's own gain is not
 enough. The gain is set to within 1.5 dB of its aim, and the sweeps then play
 at the usual level itself, so every measurement of a machine plays the same
-sweep: one 3 dB louder measures more bass distortion and gets less bass lift. A microphone that reports no such point, or whose level cannot be
+sweep: one 3 dB louder measures more bass distortion. A microphone that reports no such point, or whose level cannot be
 changed, is measured at the one level it has.
 
 A microphone at full gain can hear its own preamplifier's hiss and the rumble
@@ -329,9 +329,10 @@ Voicing and channel balance change the fit itself, so after changing either a
 **Refit with these settings** row appears: it fits your last measurement again
 and plays the result, and what played before stays in the list.
 
-**Fuller bass** reserves headroom for up to 3 dB of lift above the
-high-pass corner. The shelf keeps its full fitted gain through −3 dB of
-physical speaker volume, then eases to half of it at 0 dB. The volume tracker
+**Fuller bass** reserves headroom for 3 dB of lift above the
+high-pass corner. The shelf keeps its full gain through −3 dB of
+physical speaker volume, then eases to half of it at 0 dB, or to less when
+the measurement read clear bass distortion at that volume. The volume tracker
 does this even with **Loudness** off. Earlier profiles keep their original
 fixed shelf until you refit or measure again. A standalone vendor export has
 no volume tracker and keeps the fitted shelf fixed.
@@ -343,9 +344,11 @@ in each band. Between −35 and −20 dB of harmonic residual it progressively
 reduces the allowed boost for filters whose tuning range touches that band.
 At −20 dB or higher it skips those boosts. If either speaker lacks a
 reliable bass reading at any position, boosts reaching below 250 Hz are
-withheld. The optional shelf is your own choice, so it has a more generous
-limit: harmonics below its corner reduce it from −20 dB and withhold it at
-−10 dB. A missing bass reading, common on small speakers, does not reduce it.
+withheld. The optional shelf is your own choice, so harmonics never reduce
+it at ordinary volumes. A measurement plays at full speaker volume, so what it
+reads only decides what stays of the shelf there: harmonics below its corner
+reduce that from −20 dB, and at −10 dB nothing of it stays at full volume. A
+missing bass reading, common on small speakers, does not reduce it.
 These thresholds are conservative fitting rules. The reading includes the
 microphone and room, and cannot establish the speaker’s maximum clean output.
 No extra sweeps are needed for this estimate.
