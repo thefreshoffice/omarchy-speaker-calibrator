@@ -45,6 +45,8 @@ HELPER = Path(__file__).resolve().parent / "speaker-calibrate.py"
 # Below this the change is inaudible and not worth a round of control writes.
 VOLUME_EPSILON_DB = 0.4
 RETRY_SECONDS = 2.0
+# How often a wait for the next try looks whether it was asked to stop.
+STOP_CHECK_SECONDS = 0.05
 # Between the writes of one ramp; a write itself takes about fifteen.
 RAMP_INTERVAL_SECONDS = 0.02
 # A held volume key fires a change every forty milliseconds or so. Applying
@@ -75,9 +77,29 @@ class Tracker:
         self.sink = None
         self.running = True
         self.session = None
+        self.events = None
 
     def stop(self, *_):
         self.running = False
+        # run() waits on the subscription for the next change of a sink. End
+        # it, or a stop is only noticed when somebody touches the volume.
+        events = self.events
+        if events is not None:
+            try:
+                events.terminate()
+            except OSError:
+                pass
+
+    def pause(self):
+        """Wait before the next try, but not once asked to stop.
+
+        systemd gives a stopping service two seconds here. Sleeping the whole
+        retry time ran right up to that, and the service ended as killed and
+        failed about as often as it ended cleanly.
+        """
+        deadline = time.monotonic() + RETRY_SECONDS
+        while self.running and time.monotonic() < deadline:
+            time.sleep(STOP_CHECK_SECONDS)
 
     def find_node(self):
         """The running filter, or None.  Looked up once and kept."""
@@ -220,10 +242,10 @@ class Tracker:
             return
         while self.running:
             if not self.follow_volume():
-                time.sleep(RETRY_SECONDS)
+                self.pause()
                 continue
             if not self.watch():
-                time.sleep(RETRY_SECONDS)
+                self.pause()
 
     def watch(self):
         """Follow every sink change for as long as the subscription lives."""
@@ -235,9 +257,12 @@ class Tracker:
             )
         except OSError:
             return False
+        self.events = events
         try:
             out = events.stdout
-            while True:
+            # Checked before every wait: a stop that arrived while the volume
+            # was being followed found no subscription to end.
+            while self.running:
                 line = out.readline()
                 if not line:
                     return False
@@ -259,7 +284,9 @@ class Tracker:
                     return False
                 if ended:
                     return False
+            return True
         finally:
+            self.events = None
             events.terminate()
             try:
                 events.wait(timeout=2)

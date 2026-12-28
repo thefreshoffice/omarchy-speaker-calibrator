@@ -2676,6 +2676,67 @@ class TrackerRampTests(unittest.TestCase):
             self.assertFalse(self.tracker.watch())  # the subscription ended
         self.assertEqual(followed, [True])
 
+    def test_a_stop_ends_the_wait_for_the_next_volume_change(self):
+        import threading
+        # A subscription on which nothing ever happens, as on a machine whose
+        # volume nobody touches while the session is being closed.
+        quiet = subprocess.Popen(["/usr/bin/sleep", "30"], stdout=subprocess.PIPE, bufsize=0)
+        ended = []
+        with mock.patch.object(self.module.subprocess, "Popen", return_value=quiet):
+            watching = threading.Thread(target=lambda: ended.append(self.tracker.watch()), daemon=True)
+            watching.start()
+            deadline = time.monotonic() + 2.0
+            while self.tracker.events is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.tracker.stop()
+            watching.join(timeout=2.0)
+        try:
+            self.assertFalse(watching.is_alive(), "still waiting for a volume change after the stop")
+            self.assertIsNone(self.tracker.events)
+        finally:
+            quiet.kill()
+            quiet.wait()
+
+    def test_a_stop_that_came_before_the_subscription_does_not_wait_on_it(self):
+        class NeverRead:
+            terminated = False
+            class stdout:
+                @staticmethod
+                def readline():
+                    raise AssertionError("waited on a subscription after the stop")
+                @staticmethod
+                def close(): pass
+            def terminate(self): self.terminated = True
+            def wait(self, timeout=None): return 0
+            def kill(self): pass
+
+        subscription = NeverRead()
+        self.tracker.stop()
+        with mock.patch.object(self.module.subprocess, "Popen", return_value=subscription):
+            self.assertTrue(self.tracker.watch())
+        self.assertTrue(subscription.terminated)
+
+    def test_the_wait_before_a_retry_ends_at_a_stop(self):
+        with mock.patch.object(self.module, "RETRY_SECONDS", 0.3):
+            started = time.monotonic()
+            self.tracker.pause()
+            self.assertGreaterEqual(time.monotonic() - started, 0.25)
+        self.tracker.stop()
+        started = time.monotonic()
+        self.tracker.pause()
+        self.assertLess(time.monotonic() - started, 0.2)
+
+    def test_a_follower_that_cannot_reach_the_filter_still_stops_at_once(self):
+        import threading
+        self.tracker.wanted = lambda: True
+        self.tracker.follow_volume = lambda: False       # the filter is not there yet
+        running = threading.Thread(target=self.tracker.run, daemon=True)
+        running.start()
+        time.sleep(0.2)
+        self.tracker.stop()
+        running.join(timeout=1.0)
+        self.assertFalse(running.is_alive(), "slept its whole retry time after the stop")
+
 
 class FakeSession:
     """A control session that records writes and can be told to refuse one."""
