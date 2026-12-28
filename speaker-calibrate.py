@@ -2650,9 +2650,13 @@ MIC_GAIN_AIM_TOLERANCE_DB = 1.5
 MIC_GAIN_AIM_UNDER_DB = 1.0
 # Probes spent on it at most; the level search takes it from wherever that is.
 MIC_GAIN_AIM_PROBES = 6
-# A peak that moves by less than this share of a gain step is not the
-# microphone's to move: a click in the room, or a control that does nothing.
+# A peak that moves by less than this share of a gain step, twice in a row,
+# is not the microphone's to move: its control does nothing.  Once is a knock
+# or a key in the earlier probe, which made it read louder than it was.
 MIC_GAIN_FOLLOWS_MINIMUM = 0.25
+# How often the gain is raised again after a level search that ended with the
+# speakers playing louder than usual.
+MIC_GAIN_AFTER_SEARCH_STEPS = 2
 MIC_GAIN_STATE = DATA / "microphone-volume-restore.json"
 # A device pulled out during a measurement comes back at the level the
 # measurement left it at, which for speakers is their loudest.  What could not
@@ -3338,6 +3342,23 @@ def find_measurement_level(sink_name, mic_name, channel, channels, level_sink=No
         if heard is not None:
             played.append(heard)
     search = run_search()
+    for _ in range(MIC_GAIN_AFTER_SEARCH_STEPS):
+        # The speakers only play louder than usual for a microphone that has
+        # no gain left.  One that has, and still ended up there, was read too
+        # loud while its gain was set: somebody typing is enough.
+        played = (search.get("attempts") or [{}])[-1]
+        if (gain is None or not gain.headroom_db or search["status"] in LEVEL_SEARCH_ABORT_STATUSES
+                or search["selected_level_dbfs"] - default_level < MIC_GAIN_AIM_TOLERANCE_DB
+                or played.get("clipped_samples") or "peak_dbfs" not in played
+                or search.get("target_peak_dbfs") is None):
+            break
+        # What the recording is short of at the usual level.
+        short = (search["target_peak_dbfs"] - MIC_GAIN_AIM_UNDER_DB
+                 - (played["peak_dbfs"] + default_level - played["level_dbfs"]))
+        if short < MIC_GAIN_AIM_TOLERANCE_DB or not gain.raise_by(round(short)):
+            break
+        measurement_progress(f"Setting microphone gain · {gain.gain_db:+d} dB")
+        search = run_search()
     first = search
     while gain is not None:
         reason = hot_microphone_reason(search, default_level)
@@ -3404,7 +3425,7 @@ def raise_microphone_first(gain, run_probe, quiet_level):
         return None
     policy = LevelSearchPolicy()
     target = policy.target_peak_dbfs + LEVEL_SEARCH_START_OFFSET_DB - MIC_GAIN_AIM_UNDER_DB
-    earlier = None
+    earlier, ignored = None, 0
     for _ in range(MIC_GAIN_AIM_PROBES):
         probe = run_probe(quiet_level)
         too_loud = probe["clipped_samples"] or probe["background_rms_dbfs"] > policy.maximum_background_dbfs
@@ -3418,14 +3439,14 @@ def raise_microphone_first(gain, run_probe, quiet_level):
             missing = target - loudest
             if earlier and gain.gain_db > earlier[0]:
                 # What a step really did, once two of them have been heard.
-                change = loudest - earlier[1]
-                if change >= -MIC_GAIN_AIM_TOLERANCE_DB:
-                    followed = change / (gain.gain_db - earlier[0])
-                    if followed < MIC_GAIN_FOLLOWS_MINIMUM:
-                        return probe
-                    missing /= min(4.0, followed)
-                # Quieter after a step up: a knock was in the earlier probe,
-                # and this one is the microphone by itself.
+                followed = (loudest - earlier[1]) / (gain.gain_db - earlier[0])
+                ignored = ignored + 1 if followed < MIC_GAIN_FOLLOWS_MINIMUM else 0
+                if ignored >= 2:
+                    return probe
+                # Only a control that adds more than it says is allowed for:
+                # one that seems to add less had a knock in its earlier probe
+                # as often as not, and is simply asked again.
+                missing /= min(4.0, max(1.0, followed))
             earlier = (gain.gain_db, loudest)
         else:
             # Nothing stands out yet: a step up, but not past what is already there.

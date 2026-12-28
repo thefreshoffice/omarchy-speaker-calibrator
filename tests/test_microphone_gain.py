@@ -200,6 +200,25 @@ class MicrophoneGainTests(GainTestCase):
             speaker_calibrate.raise_microphone_first(gain, probe, -24.0)
             self.assertEqual(gain.gain_db, 22)
 
+    def test_a_key_struck_during_the_first_probe_does_not_leave_the_gain_half_set(self):
+        # Measured on a Slimbook: the first probe read -30.9 dBFS where five
+        # earlier ones read -39 to -42, the gain went up 11 dB, and the second
+        # probe read -28.3.  That is not a control that does nothing.
+        self.pipewire.base = 13076
+        keys = iter([8.4])
+
+        def probe(level):
+            added = 60.0 * math.log10(self.pipewire.values[0] / self.pipewire.base)
+            peak = -39.3 + added
+            return {"tonal_peak_dbfs": peak + 0.6, "peak_dbfs": peak + next(keys, 0.0), "tonal_blocks": 14,
+                    "prominence_db": 18.0, "clipped_samples": 0, "background_rms_dbfs": -57.0}
+        from calibration_dsp import LevelSearchPolicy
+        with mock.patch.object(speaker_calibrate, "LevelSearchPolicy", LevelSearchPolicy, create=True), \
+             speaker_calibrate.microphone_gain_managed(MIC) as gain:
+            heard = speaker_calibrate.raise_microphone_first(gain, probe, -24.0)
+            self.assertIn(gain.gain_db, (19, 20, 21))
+            self.assertLess(abs(heard["peak_dbfs"] + 19.0), 1.5)
+
     def test_the_gain_is_set_to_within_a_decibel_and_a_half_of_its_aim(self):
         # The control of this one adds 0.8 dB for every decibel asked: the
         # first step lands 4.6 dB short, which used to be left to the speakers.
@@ -247,7 +266,7 @@ class MicrophoneGainTests(GainTestCase):
         with mock.patch.object(speaker_calibrate, "LevelSearchPolicy", LevelSearchPolicy, create=True), \
              speaker_calibrate.microphone_gain_managed(MIC) as gain:
             speaker_calibrate.raise_microphone_first(gain, probe, -24.0)
-        self.assertLessEqual(len(played), speaker_calibrate.MIC_GAIN_AIM_PROBES)
+        self.assertEqual(len(played), 3)                # asked twice, ignored twice
 
     def test_an_unheard_tone_raises_in_steps_and_ends(self):
         self.pipewire.base = 13076
@@ -761,6 +780,42 @@ class LevelSearchWithGainTests(GainTestCase):
             self.assertNotIn("microphone_gain_db", result)
             self.assertEqual(self.pipewire.values, before)       # and back afterwards
             self.assertFalse(speaker_calibrate.MIC_GAIN_STATE.exists())
+
+    def louder_than_usual(self, peak=-10.7):
+        return dict(search("limited-by-maximum-level", -6.0, [
+            {"level_dbfs": -6.0, "peak_dbfs": peak, "prominence_db": 30, "clipped_samples": 0}]),
+            target_peak_dbfs=-6.0)
+
+    def at_the_usual_level(self):
+        return dict(search("converged", -12.0, [
+            {"level_dbfs": -12.0, "peak_dbfs": -7.0, "prominence_db": 30, "clipped_samples": 0}]),
+            target_peak_dbfs=-6.0)
+
+    def test_speakers_that_ended_louder_than_usual_send_a_microphone_with_gain_left_back_for_more(self):
+        # The same Slimbook run: +11 dB of 42, the sweep at its loudest, three
+        # times the bass distortion measured and no bass lift given.
+        self.pipewire.base = 13076
+        with mock.patch.object(speaker_calibrate, "raise_microphone_first", return_value=None):
+            found, _ = self.find([self.louder_than_usual(), self.at_the_usual_level()])
+        self.assertEqual((found["selected_level_dbfs"], found["status"]), (-12.0, "converged"))
+        self.assertEqual(found["microphone_gain_db"], 10)       # -10.7 at -6 is -16.7 at -12, and -7 is asked
+
+    def test_a_microphone_with_no_gain_left_keeps_the_louder_speakers(self):
+        self.pipewire.base = 35466                              # +16 dB is all it has
+        with mock.patch.object(speaker_calibrate, "raise_microphone_first", return_value=None):
+            found, _ = self.find([self.louder_than_usual(-29.1), self.louder_than_usual(-13.1)])
+        self.assertEqual((found["selected_level_dbfs"], found["status"]), (-6.0, "limited-by-maximum-level"))
+        self.assertEqual((found["microphone_gain_db"], found["microphone_gain_at_maximum"]), (16, True))
+
+    def test_a_search_that_failed_or_clipped_is_not_given_more_gain(self):
+        self.pipewire.base = 13076
+        clipped = dict(self.louder_than_usual(), attempts=[
+            {"level_dbfs": -6.0, "peak_dbfs": -10.7, "prominence_db": 30, "clipped_samples": 4}])
+        with mock.patch.object(speaker_calibrate, "raise_microphone_first", return_value=None):
+            found, _ = self.find([clipped])
+            self.assertEqual(found.get("microphone_gain_db", 0), 0)
+            with self.assertRaises(ValueError):
+                self.find([dict(self.louder_than_usual(), status="level-independent")])
 
     def test_a_failure_from_base_restores_both_channels(self):
         self.pipewire.values = [23000, 20000]
