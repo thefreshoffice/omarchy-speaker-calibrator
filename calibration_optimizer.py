@@ -300,6 +300,26 @@ def _band_rms(frequencies: np.ndarray, error: np.ndarray, usable: np.ndarray) ->
     return bands
 
 
+def heard_response_db(frequencies, level_db, correction_db) -> np.ndarray:
+    """What a check reads from a speaker that does exactly what the filters ask.
+
+    A check smooths what it records, and smoothing a corrected speaker is not
+    the same as correcting a smoothed one.  The smoothing favours peaks, so in
+    the raw measurement a hump spills over its neighbours and they read higher
+    than they are; once the filters have cut the hump, the neighbours read as
+    they are.  The fit adds its correction to the smoothed measurement, which
+    promises a few dB more beside a deep cut than any speaker can deliver, and
+    a check judged against that blames the speakers for the difference.  On the
+    laptop this was found on, four checks read 1.1 to 2.0 dB away from the
+    fit's own prediction and 0.15 to 0.3 dB away from this one, and one of
+    them had been given a warning for it.
+    """
+    return perceptual_smooth(
+        np.asarray(frequencies, dtype=float),
+        np.asarray(level_db, dtype=float) + np.asarray(correction_db, dtype=float),
+    )
+
+
 def verification_report(
     frequencies: np.ndarray,
     verified_db: np.ndarray,

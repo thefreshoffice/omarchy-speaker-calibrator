@@ -44,6 +44,7 @@ from calibration_optimizer import (  # noqa: E402
     pleasant_in_room_target,
     optimize_peq,
 )
+from calibration_dsp import perceptual_smooth  # noqa: E402
 
 _helper_spec = importlib.util.spec_from_file_location(
     "speaker_calibrate", Path(__file__).resolve().parents[1] / "speaker-calibrate.py"
@@ -256,6 +257,73 @@ class CalibrationOptimizerTests(unittest.TestCase):
                                    fit["variants"]["normal/protected"]["predicted_response_db"], atol=0.002)
         self.assertEqual(fit["bass_shelf"]["gain_db"], 3)
         self.assertFalse(h.needs_volume_tracker({"fit": dict(fit, bass_shelf=None)}))
+
+    def shouting_midrange(self):
+        """Small speakers: no bass, and a midrange hump the fit has to cut deeply."""
+        response = self.rolled_off(300, slope_db_per_octave=18.0)
+        return response + 16.0 * np.exp(-0.5 * (np.log2(self.frequencies / 1000.0) / 0.45) ** 2)
+
+    def obedient_check(self, profile, fraction):
+        """A check of speakers that do exactly what the filters ask, against both predictions."""
+        h = speaker_calibrate
+        with mock.patch.object(h, "np", np, create=True):
+            checked = h.fit_as_checked(profile, fraction)
+            stored = h.fit_at_shelf_fraction(profile, fraction)
+        level = profile["measurement"].get("positions", {}).get(
+            "center_level_dbfs", profile["measurement"]["level_dbfs"])
+        heard = np.asarray(level) + np.asarray(stored["correction_response_db"])
+        return [verification_report(self.frequencies, heard, None, fit, self.frequencies)
+                for fit in (checked, dict(stored, measured_smoothed_db=checked["measured_smoothed_db"]))]
+
+    def test_a_check_of_speakers_that_obey_the_filters_reads_on_plan(self):
+        m = self.measurement(self.shouting_midrange())
+        fit = optimize_peq(m, "neutral", internal_mic=False)
+        self.assertLess(min(fit["correction_response_db"]), -6.0)
+        exact, as_fitted = self.obedient_check({"fit": fit, "measurement": m}, 1)
+        self.assertEqual(exact["verdict"], "pass", exact["notes"])
+        self.assertLess(exact["model_error_db"]["rms"], 0.05)
+        self.assertAlmostEqual(exact["target_error_db"]["planned"],
+                               exact["target_error_db"]["measured"], delta=0.02)
+        # The fit's own prediction corrects the smoothed measurement, where
+        # the hump still spills over its neighbours: the same obedient
+        # speakers read more than a decibel off that plan.
+        self.assertGreater(as_fitted["model_error_db"]["rms"], 1.0)
+        self.assertGreater(abs(as_fitted["target_error_db"]["planned"]
+                               - as_fitted["target_error_db"]["measured"]), 0.3)
+
+    def test_the_plan_of_a_check_follows_the_shelf_that_was_audible(self):
+        m = self.measurement(self.shouting_midrange())
+        fit = optimize_peq(m, "neutral", internal_mic=False, bass="full")
+        self.assertGreater(fit["bass_shelf"]["gain_db"], 1.0)
+        for fraction in (0.25, 1):
+            exact, _ = self.obedient_check({"fit": fit, "measurement": m}, fraction)
+            self.assertLess(exact["model_error_db"]["rms"], 0.05, fraction)
+
+    def test_a_center_check_is_planned_from_the_center_measurement(self):
+        h = speaker_calibrate
+        m = self.measurement(self.shouting_midrange())
+        fit = optimize_peq(m, "neutral", internal_mic=False)
+        center = np.asarray(m["level_dbfs"]) + 3.0 * np.sin(np.log2(self.frequencies / 80.0))
+        m["positions"] = {"order": ["center", "left", "right"], "center_level_dbfs": center.tolist()}
+        profile = {"fit": fit, "measurement": m}
+        with mock.patch.object(h, "np", np, create=True):
+            checked = h.fit_as_checked(profile, 1)
+        np.testing.assert_allclose(checked["measured_smoothed_db"],
+                                   perceptual_smooth(self.frequencies, center))
+        exact, _ = self.obedient_check(profile, 1)
+        self.assertLess(exact["model_error_db"]["rms"], 0.05)
+
+    def test_a_profile_without_its_raw_measurement_keeps_the_stored_plan(self):
+        h = speaker_calibrate
+        m = self.measurement(self.shouting_midrange())
+        fit = optimize_peq(m, "neutral", internal_mic=False)
+        for level in (None, m["level_dbfs"][:-1], [float("nan")] * self.frequencies.size):
+            bare = {key: value for key, value in m.items() if key != "level_dbfs"}
+            if level is not None:
+                bare["level_dbfs"] = level
+            with mock.patch.object(h, "np", np, create=True):
+                checked = h.fit_as_checked({"fit": fit, "measurement": bare}, 1)
+            self.assertEqual(checked["predicted_response_db"], fit["predicted_response_db"])
 
     def test_full_bass_adds_a_paid_for_shelf_at_the_knee(self):
         response = np.full(self.frequencies.size, -30.0)

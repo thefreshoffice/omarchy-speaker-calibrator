@@ -4367,6 +4367,33 @@ def fit_at_shelf_fraction(profile, fraction):
                       for key in ("predicted_response_db", "correction_response_db")}}
 
 
+def fit_as_checked(profile, fraction):
+    """The fit a check is judged against.
+
+    With the shelf that was audible, and predicted from the raw measurement
+    the way the check reads its own recording: corrected first and smoothed
+    after.  The fit's stored prediction is the other way round, which is off
+    by more than a decibel beside a deep cut.  A profile that does not carry
+    its raw measurement keeps the stored prediction.
+    """
+    fit = fit_at_shelf_fraction(profile, fraction)
+    measurement = profile["measurement"]
+    positions = measurement.get("positions")
+    # A center check needs the original center response as its baseline.
+    level = positions["center_level_dbfs"] if positions else measurement.get("level_dbfs")
+    grid = np.asarray(measurement["frequency_hz"], dtype=float)
+    correction = np.asarray(fit["correction_response_db"], dtype=float)
+    level = np.asarray(level if level is not None else [], dtype=float)
+    if level.shape != grid.shape or correction.shape != grid.shape or not np.isfinite(level).all():
+        return fit
+    from calibration_dsp import perceptual_smooth
+    from calibration_optimizer import heard_response_db
+    checked = dict(fit, predicted_response_db=heard_response_db(grid, level, correction))
+    if positions:
+        checked["measured_smoothed_db"] = perceptual_smooth(grid, level)
+    return checked
+
+
 def refine_from_check(*, persist=True):
     """Fold what the check measured back into the raw estimate and fit again."""
     load_dsp()
@@ -4627,15 +4654,8 @@ def _measure_check(profile):
         ]), axis=0).tolist()
         if channels and all("snr_db" in item for item in channels) else None
     )
-    checked_fit = fit_at_shelf_fraction(profile, shelf_fraction)
+    checked_fit = fit_as_checked(profile, shelf_fraction)
     positions = profile["measurement"].get("positions")
-    if positions:
-        # A center check needs the original center response as its baseline.
-        from calibration_dsp import perceptual_smooth
-        original = perceptual_smooth(np.asarray(profile["measurement"]["frequency_hz"]),
-                                     np.asarray(positions["center_level_dbfs"]))
-        checked_fit = dict(checked_fit, measured_smoothed_db=original,
-                           predicted_response_db=original + checked_fit["correction_response_db"])
     report = verification_report(
         measurement["frequency_hz"],
         measurement["level_dbfs"],

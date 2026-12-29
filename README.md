@@ -285,7 +285,9 @@ and everything is fitted above that.
 
 **Check the calibration** replays the sweeps through the installed filter and
 measures what actually comes out. It reports how closely the sound follows the
-plan and whether it sits closer to the target than the plain speakers did. A
+plan and whether it sits closer to the target than the plain speakers did. The
+plan is what speakers that obey the filters would read through the check's own
+smoothing, so a deep cut is not mistaken for speakers that fall short. A
 check is always made with the microphone the calibration was made with, on the
 same channels: another microphone would measure the difference between two
 microphones, not between the speakers and the plan. If that microphone is not
