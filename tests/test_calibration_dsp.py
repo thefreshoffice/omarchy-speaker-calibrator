@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sandbox  # noqa: E402,F401  (keeps every test off this machine's calibrator)
 
+import calibration_dsp  # noqa: E402
 from calibration_dsp import (  # noqa: E402
     LEVEL_SEARCH_ABORT_STATUSES,
     LevelSearchPolicy,
@@ -24,6 +25,7 @@ from calibration_dsp import (  # noqa: E402
     analyse_level_probe,
     build_measurement_signal,
     combine_microphone_measurements,
+    combine_position_measurements, estimate_harmonic_residual_db, harmonic_bands, make_sweep,
     level_after_clipping,
     level_search_advice,
     parse_mic_calibration,
@@ -335,6 +337,48 @@ class CalibrationDspTests(unittest.TestCase):
                 np.asarray(curve["response_db"]) + shape
             ).tolist()
 
+    def test_harmonic_bands_require_signal_and_clean_repeats(self):
+        spec = SweepSpec(level_dbfs=0)
+        sweep = make_sweep(spec)
+        # sin² adds a second harmonic with half the coefficient.
+        nonlinear = sweep + 0.1 * sweep**2
+        bands = {}
+        estimate_harmonic_residual_db(nonlinear, spec, 1e-5, bands=bands)
+        self.assertAlmostEqual(bands["bass"], 20*np.log10(0.05), delta=0.1)
+        self.assertAlmostEqual(bands["mid"], bands["bass"], delta=0.1)
+        weak = {}
+        estimate_harmonic_residual_db(nonlinear * 1e-4, spec, 0.001, bands=weak)
+        self.assertEqual(weak, {})
+        clean = {"harmonic_bands_db": bands}
+        clipped = dict(clean, clipped_samples=2)
+        self.assertEqual(harmonic_bands([clean, clipped], repeats=True), {})
+        self.assertEqual(harmonic_bands([clean, clean, clipped], repeats=True), bands)
+
+    def test_three_positions_align_gain_and_discount_local_nulls(self):
+        center = self.clean_measurement()
+        left, right = copy.deepcopy(center), copy.deepcopy(center)
+        notch = np.abs(np.log2(np.asarray(center["frequency_hz"]) / 750)) < 0.15
+        self.add_response_shape(left, 6 - 15 * notch)
+        self.add_response_shape(right, -4)
+        right["channels"][1]["harmonic_bands_db"] = {"bass": -21.2}
+        left["validation_curves"].pop(0)
+        combined = combine_position_measurements([center, left, right])
+        np.testing.assert_allclose(combined["level_dbfs"], center["level_dbfs"], atol=0.002)
+        self.assertEqual(combined["positions"]["alignment_db"], [0, -6, 4])
+        self.assertEqual(combined["channels"][1]["harmonic_bands_db"]["bass"], -21.2)
+        self.assertGreater(min(np.asarray(combined["channels"][0]["uncertainty_db"])[notch]), 6)
+        self.assertEqual(len(combined["validation_curves"]), 4)
+        for curve in combined["validation_curves"]:
+            original = next(c for c in center["validation_curves"]
+                            if c["output_channel"] == curve["output_channel"]
+                            and c["repeat"] == curve["repeat"] + 1)
+            np.testing.assert_allclose(curve["response_db"], original["response_db"], atol=0.002)
+        with self.assertRaises(ValueError):
+            combine_position_measurements([center, left])
+        right["quality"]["accepted"] = False
+        with self.assertRaises(ValueError):
+            combine_position_measurements([center, left, right])
+
     def test_two_microphones_are_combined_after_independent_analysis(self):
         first = self.clean_measurement()
         second = copy.deepcopy(first)
@@ -557,6 +601,33 @@ class LevelSearchTests(unittest.TestCase):
             }
         return run_probe
 
+    def test_a_level_next_to_the_usual_one_becomes_the_usual_one(self):
+        usual = -12.0
+        for peak_at_quiet, chosen in ((-18.0, -12.0), (-19.4, -12.0), (-20.5, -12.0), (-17.5, -12.0),
+                                      (-16.9, -13.1),     # would play 1.1 dB hotter than proposed
+                                      (-21.0, -9.0)):     # too far off: the microphone needs it louder
+            probe = {"peak_dbfs": peak_at_quiet, "prominence_db": 20.0, "clipped_samples": 0,
+                     "background_rms_dbfs": -60.0}
+            plan = plan_probe_level(-24.0, probe, (-36.0, -6.0), usual_level_dbfs=usual)
+            self.assertAlmostEqual(plan["level_dbfs"], chosen, places=6, msg=peak_at_quiet)
+            self.assertAlmostEqual(plan_probe_level(-24.0, probe, (-36.0, -6.0))["level_dbfs"],
+                                   -24.0 + (-6.0 - peak_at_quiet), places=6)
+
+    def test_the_usual_level_is_not_taken_above_a_level_that_clipped(self):
+        probe = {"peak_dbfs": -17.0, "prominence_db": 20.0, "clipped_samples": 0, "background_rms_dbfs": -60.0}
+        plan = plan_probe_level(-24.0, probe, (-36.0, -14.0), usual_level_dbfs=-12.0)
+        self.assertAlmostEqual(plan["level_dbfs"], -14.0)
+
+    def test_two_runs_a_decibel_apart_play_the_same_sweep(self):
+        # Microphone gains that came out 1.2 dB apart, as two runs on one laptop do.
+        chosen = []
+        for gain in (4.2, 5.4):
+            search = search_measurement_level(
+                self.fake_microphone(gain), start_level_dbfs=-24.0, bounds=(-36.0, -6.0), usual_level_dbfs=-12.0)
+            self.assertEqual(search["status"], "converged")
+            chosen.append(search["selected_level_dbfs"])
+        self.assertEqual(chosen, [-12.0, -12.0])
+
     def test_search_lands_on_target_in_two_probes(self):
         search = search_measurement_level(
             self.fake_microphone(8.0), start_level_dbfs=-24.0, bounds=(-36.0, -6.0)
@@ -690,6 +761,60 @@ class LevelSearchTests(unittest.TestCase):
             self.fake_microphone(8.0), start_level_dbfs=-24.0, bounds=(-36.0, -6.0)
         )
         self.assertEqual(level_search_advice(search), ([], []))
+
+class RepeatedDirectSoundTests(unittest.TestCase):
+    """A desk reflection as strong as the direct sound must not move the gate between repeats."""
+
+    RATE = 48000
+
+    def impulses(self, strengths, shifts=(0, 0, 0)):
+        found = []
+        for second, shift in zip(strengths, shifts):
+            impulse = np.zeros(8192)
+            impulse[2400 + shift] = 1.0
+            impulse[2433 + shift] = second              # 0.7 ms later
+            found.append(impulse)
+        return found
+
+    def test_near_equal_arrivals_give_every_repeat_the_first_one(self):
+        impulses = self.impulses((0.98, 1.02, 0.99))
+        self.assertEqual([calibration_dsp.locate_direct_sound(item, self.RATE, 2400) for item in impulses],
+                         [2400, 2433, 2400])            # chosen one by one, they disagree
+        self.assertEqual(calibration_dsp.locate_repeated_direct_sound(impulses, self.RATE, 2400), [2400] * 3)
+
+    def test_a_repeat_that_starts_elsewhere_is_followed(self):
+        impulses = self.impulses((1.02, 1.02, 0.98), (0, 33, -5))
+        self.assertEqual(calibration_dsp.locate_repeated_direct_sound(impulses, self.RATE, 2400),
+                         [2400, 2433, 2395])
+
+    def test_a_weak_ripple_before_the_direct_sound_is_not_taken_for_it(self):
+        impulses = self.impulses((3.0, 3.0, 3.0))
+        self.assertEqual(calibration_dsp.locate_repeated_direct_sound(impulses, self.RATE, 2400), [2433] * 3)
+
+    def hissing(self, levels, shifts=(0, 7, -5), seed=3):
+        generator = np.random.default_rng(seed)
+        found = []
+        for level, shift in zip(levels, shifts):
+            impulse = generator.normal(0.0, level, 8192)
+            impulse[2400 + shift] += 1.0
+            found.append(impulse)
+        return found
+
+    def test_hiss_does_not_move_the_gate(self):
+        # Lined up on whole windows, the noise of one repeat fitted the noise
+        # of the next better than the one arrival did, and gates landed
+        # milliseconds off: in a microphone's own hiss, long before a room's.
+        for seed in range(8):
+            impulses = self.hissing((0.12, 0.12, 0.12), seed=seed)
+            self.assertEqual(calibration_dsp.locate_repeated_direct_sound(impulses, self.RATE, 2400),
+                             [2400, 2407, 2395], seed)
+
+    def test_a_first_repeat_drowned_in_noise_is_not_what_the_others_are_lined_up_on(self):
+        for seed in range(8):
+            impulses = self.hissing((0.45, 0.05, 0.05), seed=seed)
+            found = calibration_dsp.locate_repeated_direct_sound(impulses, self.RATE, 2400)
+            self.assertEqual(found[1:], [2407, 2395], seed)
+
 
 if __name__ == "__main__":
     unittest.main()

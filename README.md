@@ -1,14 +1,14 @@
 # Omarchy Speaker Calibrator
 
-**Measure your speakers with a microphone. Get them to sound the way they
-should. In about thirty seconds, from the Omarchy bar.**
+![Speaker Calibrator 1.4. Tune it. Prove it. Auto mic levels, optional three-position EQ and a calibration score.](preview.png)
 
-![Speaker Calibrator: make every laptop sound great, like a MacBook](preview.png)
+Tune your laptop speakers from the Omarchy bar. The calibrator sets the mic
+level, measures each speaker and applies a custom PipeWire equalizer. A
+single-position measurement takes about 30 seconds.
 
-Laptop speakers have peaks and dips of ten decibels or more, and no two
-machines are wrong in the same way. This measures yours with a microphone you
-already own, works out what to subtract, and installs a PipeWire filter that
-does it. Everything happens in the panel. Nothing needs a terminal.
+**New in 1.4** · [Check your score](#checking-the-result), try
+[three positions](#measuring-one-or-three-positions) with an external mic,
+or let a second measurement verify a proposed improvement.
 
 ## Install
 
@@ -16,13 +16,32 @@ does it. Everything happens in the panel. Nothing needs a terminal.
 omarchy plugin add https://github.com/thefreshoffice/omarchy-speaker-calibrator.git --enable
 ```
 
-That is the whole installation. Omarchy asks where to put the bar widget.
+Omarchy asks where to put the bar widget. Playing any calibration requires
+`lsp-plugins-lv2`. New measurements also need `python-numpy` and
+`python-scipy`. If dependencies are missing,
+**Install missing packages** at the top of the panel opens a terminal for
+approval. The panel checks for completion for up to two minutes. You can
+reopen it later to check again.
 
-The filter chain uses `lsp-plugins-lv2`, which Omarchy pacstraps from its own
-package list, so it is already there. Measuring additionally needs
-`python-numpy` and `python-scipy`, which Omarchy does not ship; the panel
-notices they are absent and installs them in one press, again from Omarchy's
-own packages rather than the AUR. Nothing here needs a terminal.
+For a fresh installation with measurement support in one command, use this
+instead of the command above. Omarchy skips packages already installed.
+
+```bash
+omarchy pkg add python-numpy python-scipy lsp-plugins-lv2 rtkit && omarchy plugin add https://github.com/thefreshoffice/omarchy-speaker-calibrator.git --enable
+```
+
+The Python extensions come from Arch so the package manager keeps their
+compiled libraries compatible with Python. The plugin runs without a private
+Python environment. Omarchy's Git plugin installer has no package dependency
+step of its own.
+
+### Test this branch on another laptop
+
+The install command above follows the default branch. To test a local
+checkout, run `bash tools/build-slimbook-kit.sh` in the repository and copy
+`../slimbook-speaker-test.tar.gz` to the other laptop. The
+[Slimbook guide](docs/slimbook-test.md) covers setup, comparing the built-in
+and USB mics, and restoring normal playback.
 
 ### MacBook10,1 audio setup
 
@@ -68,12 +87,25 @@ asahi-audio update replaces it.
    already selected. Pick another microphone and the panel keeps that choice;
    once a calibration is installed it starts from the devices that one was
    made with, whenever they are connected.
-3. **Be quiet for about thirty seconds.** You will hear six sweeps: three per
-   speaker.
+3. **Stay quiet for about thirty seconds.** Short probes set the mic level
+   before three sweeps play through each speaker.
 4. **Listen.** If the measurement passes its quality checks it plays right
    away and goes to the top of the **Calibrations** list. The one you had
    before is right under it: click it to hear it again, and click the new one
    to come back.
+5. **Check this calibration.** Leave the mic in place and the volume unchanged.
+   A conclusive check shows a score out of 100 and how much closer to the target it is.
+
+![Speaker Calibrator showing a checked result, sharing, five sound switches and the equalizer](screenshot.png)
+
+*Example from a Framework Laptop 12 with a USB mic. The 84/100 score describes
+this calibration. Of the usable frequency points, 42% met the confidence
+threshold for boosting.*
+
+When a WirePlumber smart filter feeds the selected output, the panel names it
+above **Calibrate speakers**. A sweep aimed at the speakers can still go
+through that filter. Leave speaker protection on. If an optional EQ should
+stay out of the calibration, turn it off and re-scan the devices first.
 
 ### Switching calibrations
 
@@ -89,8 +121,6 @@ disk. The pin keeps one past the last
 ten, and the bin deletes one that is not playing. Deep bass and the loudness
 compensation are switches of this machine, so they stay as they are when you
 switch.
-
-![The panel: four switches, the equalizer, and the calibrate button](screenshot.png)
 
 Middle-click the bar icon to re-scan for devices. If a measurement fails a
 quality gate it is kept for diagnosis but never installed, so a bad
@@ -109,7 +139,7 @@ output on its own.
 | Switch | What it does |
 | --- | --- |
 | **Calibration** | Switch it off to hear the plain speakers, level-matched so only the tone changes. |
-| **Fuller bass** | Lifts the bass by 3 dB at every volume. |
+| **Fuller bass** | Adds up to 3 dB and backs off at high speaker volume. |
 | **Deep bass** | Suggests low notes the speakers cannot physically play, using their harmonics. |
 | **Loudness** | Follows the volume: the quieter you play, the more bass comes back, the way hearing needs it. |
 | **Make it louder** | Gives back the volume the correction takes away. The limiter works harder at full volume. |
@@ -143,7 +173,25 @@ box. It is on by default; the switch turns it off.
 
 ## How it works
 
-### Measuring
+### Measuring one or three positions
+
+**One position is the default.** With an external mic, turn on **Measure
+three positions** for a single calibration. Start at ear height in the center
+of your listening position. Keep the laptop and microphone
+orientation fixed. Move the mic 15–20 cm left of center, then 15–20 cm right
+of center. Press the button at each position when ready. Each takes about
+30 seconds and has its own level check. You can retry a failed step or cancel
+between steps. Only a complete series creates a new calibration.
+
+The fit uses the median response for each speaker after matching the midrange
+levels across positions. Where moving the microphone changes the response
+substantially, the optimizer trusts the measurement less. One clean repeat
+per speaker at every position is held back to validate the fit. Refit uses
+the combined curves. Return the mic to the center for **Check**. Its score
+covers the center only, so **Improve from the check** is unavailable for
+these profiles.
+
+### Sweep analysis
 
 Three exponential sine sweeps per speaker, left and right measured
 independently. The analyzer deconvolves the response, finds the direct sound,
@@ -167,11 +215,44 @@ of open audio streams, because a player that is paused without closing its
 stream looks the same as one that plays, and it does not leave it to the
 microphone, which cannot tell quiet music from a fan.
 
+On laptops where the speakers and headphone jack share an output, the plugin
+checks the active port before each probe and sweep playback. If it reports
+headphones, unplug them and start again. Keep them unplugged while measuring,
+as switching ports cannot stop a sweep already playing.
+
+**Every measurement starts from the same point**, a recalibration and a check
+as much as the first run. The speakers go to their hardware's 0 dB, which is
+100% unless the output can amplify above it, with left and right equal, the microphone's own hardware to 0 dB, and the volume the system
+remembers for the playback tool is ignored. A calibration also flattens the running filter. A
+muted output, or one at zero, is refused instead of opened up. Your own
+volumes come back when the measurement ends, pass or fail, and after a run
+that was killed. Speakers or a microphone pulled out during a measurement
+get theirs back when they return and the helper next starts, within a week.
+Music that is playing, or headphones that are plugged in, stop a measurement
+before any volume is raised.
+
+**Then the volume is tested.** Short probes set the sweep level, starting
+quietly, while the plugin reads the output itself: a probe that arrives more
+than 1 dB louder or quieter than it was asked to stops the measurement
+before the full sweeps. The panel shows the microphone peak. A compressed
+or expanded response at any input level triggers a confirmation where
+possible. Two probes 6 dB apart stay within the tested range. If the
+response still looks nonlinear, the plugin stops before the full sweeps. Check mic placement
+and automatic gain before retrying.
+
 Setting levels is the plugin's job, the microphone's as much as the speakers'.
-A built-in microphone is often left at full input gain, where the
-preamplifier's own hiss and the rumble below the measured band read as a loud
-room and the quietest probe already clips. When the level search stops for a
-reason that points at that, it lowers the microphone's input level a step
+What the desktop shows as 100% is the most a microphone can amplify, +16 dB on
+one USB microphone and +42 dB on a laptop's own. So a measurement starts where
+the hardware adds nothing, and raises the microphone first, on quiet probes.
+The speakers only play louder than usual when the microphone's own gain is not
+enough. The gain is set to within 1.5 dB of its aim, and the sweeps then play
+at the usual level itself, so every measurement of a machine plays the same
+sweep: one 3 dB louder measures more bass distortion. A microphone that reports no such point, or whose level cannot be
+changed, is measured at the one level it has.
+
+A microphone at full gain can hear its own preamplifier's hiss and the rumble
+below the measured band as a loud room, and clip on the quietest probe. When
+the level search stops for a reason that points at that, it lowers the microphone's input level a step
 (12 dB, three steps at most) and searches again, which also lets the sweeps
 play louder and stand further above the room. The level is put back exactly as
 it was when the measurement ends, pass or fail, and it is written down before
@@ -204,17 +285,37 @@ and everything is fitted above that.
 
 **Check the calibration** replays the sweeps through the installed filter and
 measures what actually comes out. It reports how closely the sound follows the
-plan and whether it sits closer to the target than the plain speakers did. A
+plan and whether it sits closer to the target than the plain speakers did. The
+plan is what speakers that obey the filters would read through the check's own
+smoothing, so a deep cut is not mistaken for speakers that fall short. A
 check is always made with the microphone the calibration was made with, on the
 same channels: another microphone would measure the difference between two
 microphones, not between the speakers and the plan. If that microphone is not
-connected, the button says so and waits. The deep-bass add-on is muted during a
-check, because it invents harmonics no linear model predicts and would
-otherwise read as error.
+connected, the button says so and waits. Checks temporarily silence Deep bass and Loudness to isolate
+the fitted filters. The panel reports a score out of 100 for a conclusive
+check, and how much closer to the target the sound measures. A built-in
+microphone is enough for this; an external one can refine the result further.
+**Fine correction** under Measurement details shows the percentage of usable
+frequency points that meet the optimizer's confidence threshold for boosting.
+It says how finely the plugin may correct, not how good the result is.
 
-**Improve from the check** feeds that residual back in and fits again, using
-the same gates. It is level-neutral, so iterating never drifts the overall
-loudness.
+**Improve from the check** tries two fits using half and all of the reliable
+difference between the prediction and the check. It projects each change in
+EQ onto the same measured response. Both fits keep the usual safety and
+repeatability checks. A candidate must reduce the projected RMS error by at
+least 0.15 dB without worsening any broad band by more than 0.5 dB. The
+panel temporarily applies the best candidate and plays up to six more
+sweeps. Only a passing check that also meets both measured margins replaces
+your calibration. Leave the microphone in place and the volume unchanged.
+
+For a new local calibration, the first comparable check can restore the
+previous passing calibration if the new one fails, target error rises by at
+least 0.15 dB, or a broad band worsens by more than 0.5 dB. Both profiles
+stay in the library. This requires matching equipment, position mode and
+fit settings, recorded playback levels within 0.5 dB, sweeps that played within
+6 dB of each other and at least 80% overlap
+of the larger set of usable frequencies. A different mic starts a new
+comparison. An inconclusive check leaves the calibration in place.
 
 ## Tune the fit
 
@@ -230,8 +331,29 @@ Voicing and channel balance change the fit itself, so after changing either a
 **Refit with these settings** row appears: it fits your last measurement again
 and plays the result, and what played before stays in the list.
 
-**Fuller bass**, on the main view, adds a +3 dB low shelf placed clear of the
-high-pass corner, paid for by input trim like any boost.
+**Fuller bass** reserves headroom for 3 dB of lift above the
+high-pass corner. The shelf keeps its full gain through −3 dB of
+physical speaker volume, then eases to half of it at 0 dB, or to less when
+the measurement read clear bass distortion at that volume. The volume tracker
+does this even with **Loudness** off. Earlier profiles keep their original
+fixed shelf until you refit or measure again. A standalone vendor export has
+no volume tracker and keeps the fitted shelf fixed.
+
+The analyzer estimates second and third harmonics relative to the fundamental
+in four bands from 120 Hz to 6 kHz. A band needs at least two strong frames
+in each of at least two clean sweeps. The optimizer uses the worse speaker
+in each band. Between −35 and −20 dB of harmonic residual it progressively
+reduces the allowed boost for filters whose tuning range touches that band.
+At −20 dB or higher it skips those boosts. If either speaker lacks a
+reliable bass reading at any position, boosts reaching below 250 Hz are
+withheld. The optional shelf is your own choice, so harmonics never reduce
+it at ordinary volumes. A measurement plays at full speaker volume, so what it
+reads only decides what stays of the shelf there: harmonics below its corner
+reduce that from −20 dB, and at −10 dB nothing of it stays at full volume. A
+missing bass reading, common on small speakers, does not reduce it.
+These thresholds are conservative fitting rules. The reading includes the
+microphone and room, and cannot establish the speaker’s maximum clean output.
+No extra sweeps are needed for this estimate.
 
 **Channel balance** trims a broadband level difference between the two
 speakers, which pulls the stereo image off centre. It only ever acts on a
@@ -244,10 +366,8 @@ reaches you.
 **Loudness**, on the main view, follows the volume and puts back what hearing drops
 as the level falls, using the ISO 226:2023 equal-loudness curves. Full volume
 is the reference: it does nothing there and more the further down you play.
-The loudness stays the same either way; only the tone moves. It is the one
-part of this that needs something running in the background, because only the
-output device knows the listening level. It is on by default for a new calibration; its switch turns it off, and the
-setting is kept across refits.
+It shares the background volume tracker with **Fuller bass**. Loudness
+starts enabled for a new calibration and keeps its setting across refits.
 
 ### Which microphones can measure
 
@@ -307,9 +427,9 @@ recording will not follow the sweep level.
 
 Not every machine exposes its processing as a switch. The level probes
 therefore also check that the recorded level follows the played level
-one-for-one. When it does not, the result carries a warning, and names any
-processing switch that is still on for that microphone together with the
-`amixer` command that turns it off.
+one-for-one. Persistent compression or expansion stops calibration before
+the sweeps. The diagnostic command below helps identify processing that
+may still be active.
 
 To check a machine without calibrating anything, a few quiet chirps and no
 sweeps:
@@ -413,12 +533,14 @@ it works for adds a little. The
 [registry](https://github.com/thefreshoffice/omarchy-speaker-profiles) has a
 page per machine with every profile's graph.
 
-After a calibration with an external microphone the panel puts **Check this
-calibration** right under the switches, until it has been checked: a check is
-worth up to 28 of the 100 points. Once it has passed, the same place offers
-**Share with everyone**, until it is shared. Both are also in their folds,
-under Tune the fit and Save and share. A new upload for the same machine and kind
-of microphone takes the place of your earlier one.
+After a local calibration, **Check this calibration** and **Share with
+everyone** appear above the sound switches, with a built-in microphone as
+much as with an external one. The panel recommends the check first; you can
+share without it, but not after a check that failed. A conclusive check displays a local
+score out of 100, calculated without a network request or community votes.
+A check can contribute up to 28 points. Changing Fuller bass or the gain
+setting makes the old check stale until you switch back or run a new one.
+A new upload for the same machine and kind of microphone replaces the old one.
 
 ## Sharing a calibration
 
@@ -502,15 +624,18 @@ and neither happens by itself:
   GitHub sees your address and which model's list was asked for, as any web
   server would. After a no, or with **Look online for shared calibrations** switched off, nothing is requested.
 - **Sharing your calibration.** Only when you press **Share with
-  everyone**, which the first time shows what it sends: the filters, the
+  everyone** and then agree. Every time, it first names the GitHub account that
+  is signed in on this computer, under which the calibration is stored
+  publicly, and sends nothing until you agree to that account; if another one
+  is signed in by then, it asks again. It sends: the filters, the
   measured and corrected curves, how the measurement went, your machine's model
   as its firmware names it (vendor, product, SKU, board), and the name PipeWire
   gives the laptop's own speakers, which is their place on the board (for
   example `alsa_output.pci-0000_00_1f.3.analog-stereo`). It never contains your
   user name, a path, a microphone's name, the name of a USB or Bluetooth
   output, a serial number, a recording, or free text of any kind. The press
-  first asks the GitHub command line tool (`/usr/bin/gh`) whether it is signed
-  in, which reaches GitHub. If it is, the plugin hands that tool the profile on
+  first asks the GitHub command line tool (`/usr/bin/gh`) which account is
+  signed in, which reaches GitHub. If it is, the plugin hands that tool the profile on
   its standard input and the tool submits it under your account; the plugin
   never sees your token, and starts the tool without the environment's `PATH`,
   proxy, host or token settings, always for `github.com`. Without the tool, the
@@ -551,7 +676,7 @@ created outside it and stay behind:
 | Path | What it is |
 | --- | --- |
 | `~/.config/systemd/user/omarchy-speaker-tuning.service` | runs the filter graph |
-| `~/.config/systemd/user/omarchy-speaker-loudness.service` | follows the volume for loudness compensation |
+| `~/.config/systemd/user/omarchy-speaker-loudness.service` | follows the volume for Loudness and Fuller bass |
 | `~/.config/pipewire/omarchy-speaker-tuning.conf` | the filter sink |
 | `~/.config/pipewire/omarchy-speaker-tuning.conf.d/90-tuning.conf` | the measured filters |
 | `~/.config/systemd/user/omarchy-speaker-trial.service` | only while an exported tuning is on trial; Switch off completely removes it |
@@ -559,7 +684,9 @@ created outside it and stay behind:
 | `~/.config/pipewire/omarchy-speaker-trial.conf.d/90-trial.conf` | the trial's filters, same lifetime |
 | `~/.local/share/omarchy-speaker-calibrator/` | profiles, checks, and the recorded sweeps; also `registry.json` (your answer about looking online, links to what you shared and which calibration each came from) and `registry-cache.json` (the last list for your model) |
 | `~/.local/share/omarchy-speaker-calibrator/microphone-processing-restore.json` | exists only during a measurement: which microphone switches to put back |
-| `~/.local/share/omarchy-speaker-calibrator/microphone-volume-restore.json` | exists only during a measurement that lowered the microphone's input level: what to put back |
+| `~/.local/share/omarchy-speaker-calibrator/speaker-volume-restore.json` | exists only during a measurement: the speaker volume to put back |
+| `~/.local/share/omarchy-speaker-calibrator/microphone-volume-restore.json` | exists only during a measurement that changed the microphone's input level: what to put back |
+| `~/.local/share/omarchy-speaker-calibrator/volume-restore-owed.json` | exists only after speakers or a microphone were pulled out during a measurement, for a week at most: the volume to give them back when they return |
 | `~/Downloads/*.speaker-calibration.json` | calibrations you exported, or that someone gave you |
 | `~/Downloads/omarchy-tuning-*/` | vendor tunings you exported |
 
@@ -594,14 +721,15 @@ rm -rf ~/.local/share/omarchy-speaker-calibrator
 | Package | Ships with Omarchy | Needed for |
 | --- | --- | --- |
 | `pipewire` | yes | everything |
-| `lsp-plugins-lv2` | yes | the filter chain, the limiter, loudness compensation |
+| `lsp-plugins-lv2` | not always | the filter chain, the limiter, loudness compensation |
+| `rtkit` | varies by installation | recommended for realtime audio scheduling |
 | `python-numpy` | no | measuring |
 | `python-scipy` | no | measuring |
 
-Only measuring waits on the two Omarchy does not ship. The panel checks all
-three and offers to install whichever are missing, so removing one by hand is
-recoverable without a terminal. The plugin uses Arch's system Python so its DSP
-environment is deterministic even when another Python is first on `PATH`.
+The panel checks the Python packages and limiter and offers RTKit if missing.
+After installing RTKit, sign out and back in so audio services can use it.
+The plugin uses Arch's system Python so its DSP environment is deterministic
+even when another Python is first on `PATH`.
 
 ## Research basis
 

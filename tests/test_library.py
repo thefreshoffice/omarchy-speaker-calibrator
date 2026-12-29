@@ -58,6 +58,7 @@ class LibraryTestCase(unittest.TestCase):
         self.data.mkdir(mode=0o700)
         self.config = root / "config"
         paths = {
+            "LIMITER_PROBE": root / "limiter_stereo.ttl",
             "DATA": self.data, "PROFILE": self.data / "active-profile.json",
             "PROPOSAL": self.data / "proposed-profile.json",
             "PREVIOUS_PROFILE": self.data / "previous-profile.json",
@@ -68,6 +69,7 @@ class LibraryTestCase(unittest.TestCase):
         }
         for name, value in paths.items():
             self.patch(name, value)
+        helper.LIMITER_PROBE.touch()
         self.activated = []
         if self.fake_activate:
             self.patch("activate_profile", lambda item: self.activated.append(item["created_at"]) or "live")
@@ -91,6 +93,34 @@ class LibraryTestCase(unittest.TestCase):
 
 
 class AddingAndPlayingTests(LibraryTestCase):
+    def test_worse_new_install_restores_the_comparable_checked_profile_once(self):
+        self.patch("VERIFICATION", self.data / "verification.json")
+        self.patch("HOST", self.config / "pipewire/host.conf")
+        self.patch("UNIT", self.config / "systemd/user/unit.service")
+        self.patch("write_unit", lambda *args: None)
+        first = profile("2026-11-01T10:00:00+00:00")
+        self.install(first)
+        baseline = dict(profile_created_at=first["created_at"], verdict="pass", score=81, stale=False, speaker_volume_db=-9)
+        helper.VERIFICATION.write_text(json.dumps(baseline))
+        new = profile("2026-11-02T10:00:00+00:00", gain=-3)
+        helper.install_profile(new)
+        pending = self.data / "pending-comparison.json"
+        self.assertTrue(pending.exists())
+        with mock.patch.object(helper, "compare_checks", return_value={"worse": True}, create=True):
+            result = helper.finish_check(new, {"verdict": "pass"})
+        self.assertTrue(result["restored"])
+        self.assertEqual(helper.load_profile(helper.PROFILE)["library_id"], first["library_id"])
+        self.assertEqual(helper.load_verification()["score"], 81)
+        self.assertFalse(pending.exists())
+        self.assertEqual(len(self.rows()), 2)
+
+    def test_mic_or_target_change_is_not_a_rollback_candidate(self):
+        old = profile("first")
+        for changed in (dict(microphone={"name": "usb"}), dict(voicing="warm"),
+                        dict(speaker={"name": "other"}), dict(imported={"name": "file"}),
+                        dict(measurement={"positions": {"order": ["center", "left", "right"]}})):
+            self.assertFalse(helper.comparable_profiles(old, dict(old, **changed)))
+
     def test_a_new_calibration_plays_and_the_one_before_stays_one_click_away(self):
         first = self.install(profile("2026-11-01T10:00:00+00:00"))
         second = self.install(profile("2026-11-02T10:00:00+00:00", gain=-3.0))
@@ -144,6 +174,16 @@ class AddingAndPlayingTests(LibraryTestCase):
         self.assertEqual(helper.load_profile(helper.PROFILE)["library_id"], first)
         self.assertEqual([row["id"] for row in self.rows() if row["playing"]], [first])
         self.assertEqual(self.rows()[0]["id"], first)
+
+    def test_missing_limiter_leaves_the_playing_calibration_and_library_alone(self):
+        first = self.install(profile("2026-11-01T10:00:00+00:00"))
+        self.install(profile("2026-11-02T10:00:00+00:00", gain=-3.0))
+        before = helper.PROFILE.read_bytes(), helper.LIBRARY_INDEX.read_bytes()
+        helper.LIMITER_PROBE.unlink()
+        with self.assertRaisesRegex(SystemExit, "omarchy pkg add lsp-plugins-lv2"):
+            helper.library_play(first)
+        self.assertEqual(self.activated, [])
+        self.assertEqual((helper.PROFILE.read_bytes(), helper.LIBRARY_INDEX.read_bytes()), before)
 
     def test_playing_what_already_plays_changes_nothing(self):
         first = self.install(profile("2026-11-01T10:00:00+00:00"))
@@ -219,6 +259,22 @@ class RefusalTests(LibraryTestCase):
         fcntl.flock(other, fcntl.LOCK_EX)          # as another process holding it
         with self.assertRaisesRegex(SystemExit, "Another change"):
             with helper.state_lock():
+                pass
+
+    def test_a_command_outlasts_the_volume_trackers_ramp(self):
+        import fcntl
+        import threading
+        other = os.open(helper.STATE_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, other)
+        fcntl.flock(other, fcntl.LOCK_EX)
+        release = threading.Timer(0.1, fcntl.flock, (other, fcntl.LOCK_UN))
+        release.start()
+        self.addCleanup(release.join)
+        with helper.state_lock(helper.COMMAND_LOCK_WAIT_SECONDS):
+            pass
+        fcntl.flock(other, fcntl.LOCK_EX)              # a long holder is still reported
+        with self.assertRaisesRegex(SystemExit, "Another change"):
+            with helper.state_lock(0.05):
                 pass
 
 

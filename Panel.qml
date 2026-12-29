@@ -28,6 +28,12 @@ Panel {
   // selectors.  They follow the installed profile until the user changes them.
   property string voicingMode: "neutral"
   property string bassMode: "normal"
+  property bool threePositions: false
+  readonly property bool spatialProfile: !!((service.status.profile || {}).measurement || {}).positions
+  readonly property bool canUpgradeBass: !bassProtection && localCalibration
+    && !!service.proposal && service.proposal.created_at === service.status.profile.created_at
+    && !!(service.proposal.quality || {}).accepted
+  readonly property var bassProtection: ((service.status.profile || {}).fit || {}).bass_protection || null
   property string loudnessMode: "protected"
   property string channelTrimMode: "off"
   // The folds at the bottom, and the device pickers under Calibrate.  All
@@ -139,11 +145,10 @@ Panel {
     root.shareOpen = false
     root.detailsOpen = false
     root.setupOpen = false
+    root.threePositions = false
     service.refresh()
     // A question Share asked the last time the panel was open is not still being asked.
     if (service.shareStatus !== null && service.shareStatus.state === "confirm") service.shareStatus = null
-    // Nor does what it answered stay on the main view: from now on the
-    // shared page is reached from Save and share.
     root.shareFromStep = false
   }
   function close() { root.controller.hide() }
@@ -280,9 +285,8 @@ Panel {
   // One line under the Deep bass switch: what it is, or what pressing it does.
   function deepBassDescription() {
     return service.status.deepBass === "on"
-      ? "On. Low notes are suggested by their harmonics, which these speakers can play."
-      : "Off. Your speakers are too small to make low notes at all; on, this plays their "
-        + "harmonics instead and your ear fills in the note that is missing."
+      ? "On. Suggests low notes these speakers cannot play."
+      : "Off. On, it suggests low notes these speakers cannot play."
   }
   // "Recalibrate" says nothing about which microphone did the one in use.
   // Each row now carries its own history: whether it has measured at all,
@@ -345,6 +349,8 @@ Panel {
     if (!calibrationMicrophoneConnected())
       return "Needs the " + kind + " this calibration was made with ("
         + String(mic.description || mic.name) + "), which is not connected"
+    if (root.spatialProfile)
+      return "Return the microphone to the center. This check and score cover that position only."
     return "Measure again with the " + kind + " this calibration was made with, "
       + "through the corrected output, and compare it with the plan"
   }
@@ -404,35 +410,34 @@ Panel {
         ? "Half of the loudness the correction takes away comes back."
         : "Cleanest, a little quieter than without the calibration."
   }
-  // What to do next with the calibration that plays, at most one thing: prove
-  // a calibration made with an external microphone, then share a proven one.
-  function nextStep() {
-    var playing = service.status.profile
-    if (!playing || playing.imported || !service.status.enabled || service.status.bypass) return ""
-    var check = service.status.verification
-    var current = !!(check && check.stale === false)
-    if (current && check.verdict === "fail") return ""          // Improve from the check is the way on
-    if (!(current && (check.verdict === "pass" || check.verdict === "warning")))
-      return playing.microphone && playing.microphone.internal !== true ? "check" : ""
-    return String((service.registry || {}).shared_url || "") === "" ? "share" : ""
+  readonly property bool canMeasure: (service.status.measurementSupport || {}).available !== false
+  readonly property var currentCheck: service.status.verification && service.status.verification.stale === false
+    ? service.status.verification : null
+  readonly property bool localCalibration: !!(service.status.profile && !service.status.profile.imported
+    && service.status.enabled && !service.status.vendorTrial)
+  readonly property bool checkFailed: !!(currentCheck && currentCheck.verdict === "fail")
+  readonly property bool checked: !!(currentCheck && (currentCheck.verdict === "pass" || currentCheck.verdict === "warning"))
+  readonly property var checkScore: currentCheck && currentCheck.verdict !== "inconclusive"
+    ? (currentCheck.score !== undefined ? currentCheck.score : (service.status.registry || {}).share_score) : null
+
+  function shareAgreeLabel() {
+    var account = service.shareStatus ? String(service.shareStatus.account || "") : ""
+    return account !== "" ? "I agree  ·  share as @" + account : "I agree  ·  copy it and open the form"
   }
+  // Which account, that it is public and what goes along; the README has the full list.
   function shareConfirmText() {
-    return "Sharing publishes, under your GitHub account and free for anyone to use: the filters, the "
-      + "measured curves, how the measurement went, and this machine's model as its firmware names it. "
-      + "It does not contain your user name, any path, any device name or serial, or any recording. "
-      + (service.shareStatus !== null && service.shareStatus.one_press === true
-         ? "Press again to upload it."
-         : "The GitHub tool is not signed in here, so pressing again copies the profile and opens a "
-           + "form in your browser to paste it into.")
+    var account = service.shareStatus ? String(service.shareStatus.account || "") : ""
+    return (root.checked ? "" : "Not checked yet. ")
+      + "Public on GitHub " + (account !== "" ? "as @" + account : "under the account your browser is signed in with")
+      + ", with this machine's model and measurements. No recordings or personal files."
   }
   function shareStepDescription() {
     var registry = service.registry || ({})
-    var check = service.status.verification || ({})
     var model = String((service.status.hardware || {}).label || "this machine")
-    return (check.verdict === "warning" ? "It passed its check with a warning" : "It passed its check")
-      + (registry.share_score !== null && registry.share_score !== undefined
-         ? " and rates " + root.scoreBand(registry.share_score) + ", " + Number(registry.share_score) + " of 100" : "")
-      + ": everyone with " + model + " can then play it from their panel"
+    if (root.checkFailed)
+      return "This check failed. Improve the calibration before sharing."
+    return (root.checked ? "Publish the checked profile for " + model
+        : "For " + model + "  ·  better to check it first")
       + (registry.share_replaces === true ? "  ·  replaces your earlier upload" : "")
   }
   // A refit is due when the fit's own options differ from what plays.
@@ -597,18 +602,15 @@ Panel {
   function bypassMatchText() {
     var match = Number(((service.status.compare || {}).level_match_db) || 0)
     if (match > -0.05) return ""
-    return ", matched " + Math.abs(match).toFixed(1) + " dB quieter so only the tone changes"
+    return ", " + Math.abs(match).toFixed(1) + " dB quieter to match"
   }
   // The compensator needs to know the listening level, which only the output
   // device knows, so a small service follows the volume and passes it on.
   function loudnessCompensationDescription() {
     if (service.status.loudnessCompensation !== "on")
-      return "Off. Hearing loses bass at low volume; on, the quieter you play, the more bass "
-        + "comes back (ISO 226 equal-loudness curves)."
-    return "On, following the volume"
-      + (service.status.loudnessTracker === "running" ? "" : " — but the service that "
-         + "watches the volume is not running, so the amount is frozen where it was")
-      + ". Nothing changes at full volume; the quieter you play, the more bass comes back."
+      return "Off. On, it adds bass as you turn the volume down."
+    return service.status.loudnessTracker === "running" ? "On. Adds bass as you turn the volume down."
+      : "On, but volume tracking is stopped. The amount stays fixed."
   }
   function heroMeta() {
     if (service.working) return service.message
@@ -724,8 +726,26 @@ Panel {
     if (mic)
       rows.push({ key: "Microphone", value: (mic.internal ? "internal mic" : "external mic")
         + "  ·  " + String(mic.description || "") })
-    var level = (service.proposal.measurement || {}).level_search
-    if (level && level.selected_level_dbfs !== undefined) {
+    var positions = (service.proposal.measurement || {}).positions
+    var raw = service.proposal.measurement || {}
+    var evidence = (service.proposal.fit || {}).measurement_evidence
+    if (evidence) {
+      // How much of the range the fit may correct finely, not how good the result is.
+      if (evidence.trusted_percent !== undefined)
+        rows.push({ key: "Fine correction", value: "Measured surely enough on " + root.fmt(evidence.trusted_percent, 0)
+          + "% of the range; broad corrections elsewhere"
+          + (!evidence.bass_complete ? "  ·  bass measured only in part" : "") })
+      rows.push({ key: "Level response", value: evidence.linearity === "linear"
+        ? "Linear across the level probes" : "Unconfirmed · " + String(evidence.linearity) })
+      rows.push({ key: "Processing", value: (raw.microphone_processing_suspended || []).length
+        ? "Temporarily disabled · " + raw.microphone_processing_suspended.join(", ")
+        : "No input switches changed" })
+    }
+    var level = raw.level_search
+    if (positions && Array.isArray(positions.sweep_levels_dbfs)) {
+      rows.push({ key: "Sweep levels", value: "Center / left / right · "
+        + positions.sweep_levels_dbfs.map(function (db) { return root.fmt(db, 1) }).join(" / ") + " dBFS" })
+    } else if (level && level.selected_level_dbfs !== undefined) {
       var probes = (level.attempts || []).length
       rows.push({ key: "Sweep level", value: root.fmt(level.selected_level_dbfs, 1) + " dBFS after "
         + probes + (probes === 1 ? " probe" : " probes") + "  ·  " + String(level.status || "") })
@@ -739,6 +759,18 @@ Panel {
     rows.push({ key: "Gain drift", value: root.fmt(m.worst_gain_stability_db, 2) + " dB between sweeps" })
     rows.push({ key: "Clock drift", value: root.fmt(m.clock_drift_ppm, 0) + " ppm, corrected" })
     rows.push({ key: "Harmonic residual", value: root.fmt(m.worst_harmonic_residual_db, 1) + " dB" })
+    if (level && level.microphone_gain_db)
+      rows.push({ key: "Mic adjustment", value: root.fmt(level.microphone_gain_db, 1)
+        + " dB hardware gain" + (level.microphone_gain_at_maximum ? ", its maximum" : "") + " · put back afterwards" })
+    var protection = (service.proposal.fit || {}).bass_protection
+    if (protection) {
+      var bands = protection.harmonic_bands_db || {}
+      rows.push({ key: "Bass harmonics", value: bands.bass === undefined || (evidence && !evidence.bass_complete)
+        ? "120–250 Hz · insufficient signal for both speakers"
+        : root.fmt(bands.bass, 1) + " dB relative to the fundamental at 120–250 Hz" })
+      rows.push({ key: "Fuller bass limit", value: "+" + root.fmt(protection.shelf_cap_db, 2)
+        + " dB · eases back near maximum speaker volume" })
+    }
     if (Number(m.excluded_sweeps || 0) > 0)
       rows.push({ key: "Discarded sweeps", value: String(m.excluded_sweeps) })
     if (Number(m.microphone_channels_requested || 0) > 1)
@@ -801,6 +833,8 @@ Panel {
     if (parts.length > 0) rows.push({ key: "Off plan by band", value: parts.join("  ·  ") + " dB" })
     if (check.bass_enhancer_muted)
       rows.push({ key: "Deep bass", value: "muted for the check, since the harmonics it invents are not something the filters predict" })
+    if (check.position === "center")
+      rows.push({ key: "Position", value: "Center only · calibration covers three positions" })
     if (check.analysis_band_hz)
       rows.push({ key: "Judged over", value: root.fmt(check.analysis_band_hz[0], 0) + " Hz to "
         + root.fmt(check.analysis_band_hz[1] / 1000, 0) + " kHz  ·  " + String(check.analysed_points) + " points" })
@@ -983,7 +1017,7 @@ Panel {
     property string icon: ""
     property string label: ""
     property string description: ""
-    // The one thing worth doing next, drawn the way a selected button is.
+    // Highlight the primary action with the selected button style.
     property bool highlighted: false
     signal clicked()
     readonly property bool _hot: actionMouse.containsMouse
@@ -1375,6 +1409,12 @@ Panel {
 
   Connections {
     target: service
+    function onPhaseChanged() {
+      if (service.phase === "measure" || service.phase === "verify" || service.phase === "refine") {
+        scroller.cancelFlick()
+        scroller.contentY = 0
+      }
+    }
     function onStatusChanged() {
       var playing = service.status.profile
       var playingKey = playing ? String(playing.library_id || playing.created_at || "") : ""
@@ -1531,6 +1571,57 @@ Panel {
             wrapMode: Text.WordWrap
           }
 
+          Column {
+            width: parent.width
+            visible: !!service.positionSession && !service.busy
+            spacing: Style.space(8)
+            readonly property string side: (service.positionSession || {}).next_position || ""
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              text: (parent.side === "left" ? "2 of 3" : "3 of 3")
+                + " · Move the microphone 15–20 cm " + parent.side
+                + " of center at ear height. Keep the speaker volume unchanged."
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              wrapMode: Text.WordWrap
+            }
+            Button {
+              width: parent.width
+              text: "Measure " + parent.side + " position"
+              selected: true
+              bordered: true
+              focusable: true
+              onClicked: service.continuePositions()
+            }
+            Button {
+              width: parent.width
+              text: "Cancel three-position measurement"
+              focusable: true
+              onClicked: service.cancelPositions()
+            }
+          }
+
+          ActionRow {
+            readonly property var support: service.status.measurementSupport || ({})
+            readonly property var missing: support.missing || []
+            readonly property var recommended: support.recommended || []
+            visible: missing.length + recommended.length > 0
+            width: parent.width
+            highlighted: missing.length > 0
+            icon: "󰄠"
+            label: missing.length ? "Install missing packages" : "Install RTKit for realtime audio"
+            description: (missing.length ? "Required packages · " + missing.join(", ") + ". " : "")
+              + (missing.indexOf("lsp-plugins-lv2") >= 0
+                  ? "Playback needs the LSP limiter, including for saved calibrations. "
+                  : missing.length ? "New measurements need NumPy and SciPy. You can still play saved calibrations. " : "")
+              + (recommended.length ? "RTKit is recommended for smooth playback. Sign out and back in after installing it. " : "")
+              + "Opens a terminal for package setup."
+            enabled: !service.busy
+            onClicked: service.installMeasurementSupport()
+          }
+
           ActionRow {
             visible: service.status.vendorTrial === true
             width: parent.width
@@ -1555,6 +1646,18 @@ Panel {
 
           Text {
             textFormat: Text.PlainText
+            visible: !service.working && typeof root.checkScore === "number"
+            width: parent.width
+            text: "Calibration score  " + Number(root.checkScore) + "/100  ·  " + root.scoreBand(root.checkScore)
+            color: root.currentCheck && root.currentCheck.verdict === "fail" ? root.urgent : root.accent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.title
+            font.bold: true
+            wrapMode: Text.WordWrap
+          }
+
+          Text {
+            textFormat: Text.PlainText
             visible: !service.working && service.status.verification !== undefined
               && service.status.verification !== null
             width: parent.width
@@ -1570,11 +1673,74 @@ Panel {
           }
 
           Column {
-            // The switches that get used every day, then the picture of what
-            // they do.  The setup that gets used once sits below both.
+            id: resultColumn
+            // Keep the result and its actions together, above the sound switches.
             visible: service.status.profile !== null && service.status.profile !== undefined
             width: parent.width
             spacing: Style.space(12)
+
+            ActionRow {
+              visible: root.localCalibration && !service.status.bypass && !root.checked
+              highlighted: true
+              width: parent.width
+              icon: "󰄾"
+              label: service.busy && service.phase === "verify" ? "Checking…" : "Check this calibration"
+              description: root.calibrationMicrophoneConnected() && !root.spatialProfile
+                ? (root.calibrationMicrophone().internal
+                    ? "See how much it improved. About 30 seconds."
+                    : "See how much it improved, with the same microphone. About 30 seconds.")
+                : root.checkDescription()
+              enabled: !service.busy && root.canMeasure && root.calibrationMicrophoneConnected()
+              onClicked: service.verify()
+            }
+            ActionRow {
+              id: shareStep
+              readonly property bool asking: service.shareStatus !== null && service.shareStatus.state === "confirm"
+              visible: root.localCalibration && !String((service.registry || {}).shared_url || "")
+              highlighted: root.checked || asking
+              width: parent.width
+              icon: "󰖟"
+              label: service.busy && service.phase === "share" ? (service.shareUploading ? "Sharing…" : "Checking the account…")
+                : asking && root.shareFromStep
+                  ? root.shareAgreeLabel()
+                  : "Share with everyone"
+              description: asking && root.shareFromStep ? root.shareConfirmText() : root.shareStepDescription()
+              enabled: !service.busy && !root.checkFailed
+              onClicked: {
+                var confirmed = asking && root.shareFromStep
+                root.shareFromStep = true
+                service.share(confirmed)
+              }
+            }
+            ActionRow {
+              visible: root.shareFromStep && shareStep.visible && shareStep.asking
+              width: parent.width
+              icon: "󰅖"
+              label: "Do not share"
+              enabled: !service.busy
+              onClicked: service.declineShare()
+            }
+            Text {
+              textFormat: Text.PlainText
+              visible: root.shareFromStep && service.shareNote !== ""
+              width: parent.width
+              text: service.shareNote
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+            // The page the note speaks of, here rather than in a closed fold.
+            ActionRow {
+              readonly property string sharedUrl: String((service.registry || {}).shared_url || "")
+              visible: root.localCalibration && sharedUrl !== ""
+              width: parent.width
+              icon: "󰖟"
+              label: "Shared with everyone  ·  open its page"
+              description: "Others with " + String((service.status.hardware || {}).label || "this machine")
+                + " find it in their panel"
+              onClicked: service.openRegistryPage(sharedUrl)
+            }
 
             // Headphones or a speaker taking the default output is the
             // usual reason the calibration is not in the path.  Nothing has
@@ -1616,8 +1782,8 @@ Panel {
               width: parent.width
               label: "Calibration"
               description: service.status.bypass
-                ? "Off — the plain speakers" + root.bypassMatchText()
-                : "On — switch off to hear the speakers as they were" + root.bypassMatchText()
+                ? "Off. The plain speakers" + root.bypassMatchText() + "."
+                : "On. Switch off to compare with the plain speakers."
               checked: !service.status.bypass
               enabled: !service.working
               foreground: root.foreground
@@ -1628,7 +1794,14 @@ Panel {
             Toggle {
               width: parent.width
               label: "Fuller bass"
-              description: "Lifts the bass by 3 dB at every volume."
+              description: !root.bassProtection ? (root.canUpgradeBass
+                ? "Fixed lift. Refit under Tune the fit to enable volume protection."
+                : "Fixed lift. Measure again to enable volume protection.")
+                : Number(root.bassProtection.shelf_cap_db) === 0 ? "No extra boost. The measurement showed too much distortion or an unreliable mic."
+                : root.bassMode === "full" && service.status.loudnessTracker === "stopped"
+                  ? "Volume tracking is stopped. The bass lift stays fixed."
+                : "Up to +" + Number(root.bassProtection.shelf_cap_db).toFixed(1)
+                  + " dB. Eases back near maximum speaker volume."
               checked: root.bassMode === "full"
               enabled: !service.working
               foreground: root.foreground
@@ -1665,7 +1838,7 @@ Panel {
             Toggle {
               width: parent.width
               label: "Make it louder"
-              description: "Gives back the volume the correction takes away. At full volume the limiter works harder."
+              description: "Gives back the volume the correction takes away."
               checked: root.loudnessMode !== "protected"
               enabled: !service.working
               foreground: root.foreground
@@ -1677,74 +1850,8 @@ Panel {
               }
             }
 
-            // The next step, in plain sight: a check is what proves a
-            // calibration, and a proven one is worth most to everyone else
-            // with this machine.  Both stay in their folds as well.
-            ActionRow {
-              visible: root.nextStep() === "check"
-              highlighted: true
-              width: parent.width
-              icon: "󰄾"
-              label: service.busy && service.phase === "verify" ? "Checking…" : "Check this calibration"
-              description: root.calibrationMicrophoneConnected()
-                ? "30 seconds with the same microphone: it proves the calibration works, and adds up "
-                  + "to 28 points to its score when you share it"
-                : root.checkDescription()
-              enabled: !service.busy && root.calibrationMicrophoneConnected()
-              onClicked: service.verify()
-            }
-            ActionRow {
-              id: shareStep
-              readonly property bool asking: service.shareStatus !== null && service.shareStatus.state === "confirm"
-              visible: root.nextStep() === "share"
-              highlighted: true
-              width: parent.width
-              icon: "󰖟"
-              label: service.busy && service.phase === "share" ? "Sharing…"
-                : asking && root.shareFromStep
-                  ? (service.shareStatus.one_press === true ? "Yes, share it" : "Yes, copy it and open the form")
-                  : "Share with everyone"
-              description: root.shareStepDescription()
-              enabled: !service.busy
-              onClicked: {
-                var confirmed = asking && root.shareFromStep
-                root.shareFromStep = true
-                service.share(confirmed)
-              }
-            }
-            Text {
-              textFormat: Text.PlainText
-              visible: root.shareFromStep && shareStep.visible && shareStep.asking
-              width: parent.width
-              text: root.shareConfirmText()
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-            Text {
-              textFormat: Text.PlainText
-              visible: root.shareFromStep && service.shareNote !== ""
-              width: parent.width
-              text: service.shareNote
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-            // The page the note speaks of, here rather than in a closed fold.
-            ActionRow {
-              readonly property string sharedUrl: String((service.registry || {}).shared_url || "")
-              visible: root.shareFromStep && sharedUrl !== ""
-              width: parent.width
-              icon: "󰖟"
-              label: "Shared with everyone  ·  open its page"
-              description: "Others with " + String((service.status.hardware || {}).label || "this machine")
-                + " find it in their panel"
-              onClicked: service.openRegistryPage(sharedUrl)
-            }
-
             Column {
+              id: equalizerColumn
               visible: service.status.profile !== null && service.status.profile !== undefined
                 && service.status.profile.fit !== null && service.status.profile.fit !== undefined
               width: parent.width
@@ -1759,7 +1866,12 @@ Panel {
               Canvas {
                 id: eqCanvas
                 width: parent.width
-                height: Style.space(160)
+                // Ends just inside the panel as it opens, whatever stands above it.
+                readonly property real startsAt: resultColumn.y + equalizerColumn.y + y
+                readonly property real room: panel.fittedContentHeight(Style.space(4000), Style.space(760))
+                  - panel.verticalContentInset - startsAt
+                height: Math.round(Math.max(Style.space(110), Math.min(Style.space(200), room)))
+                onHeightChanged: requestPaint()
                 antialiasing: true
                 opacity: service.status.bypass ? 0.35 : 1.0
                 onPaint: root.paintEqualizer(eqCanvas, service.status.profile ? service.status.profile.fit : null)
@@ -1941,9 +2053,37 @@ Panel {
             PanelSeparator { foreground: root.foreground }
           }
 
+          Text {
+            readonly property string filterName: String((service.sinks[root.sinkIndex] || {}).smartFilter || "")
+            textFormat: Text.PlainText
+            visible: filterName !== ""
+            width: parent.width
+            text: filterName + " is linked to this output. Its processing may affect the measurement "
+              + "and combine with the calibration. Turn off optional EQ if you want to measure without it. "
+              + "Keep speaker protection on."
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+          }
+
+          Toggle {
+            width: parent.width
+            visible: !root.selectedMicIsInternal() && !service.positionSession
+            label: "Measure three positions"
+            description: "Optional · Start at ear height in the center. You choose when to measure left and right."
+            checked: root.threePositions
+            enabled: !service.busy
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            onClicked: root.threePositions = !root.threePositions
+          }
+
           Button {
             width: parent.width
             text: service.busy && service.phase === "measure" ? "Measuring… keep quiet"
+              : service.positionSession ? "Continue at the top of the panel"
+              : root.threePositions && !root.selectedMicIsInternal() ? "Measure center · 1 of 3"
               : (service.status.profile ? "Calibrate again" : "Calibrate speakers")
             // A gauge, not headphones: this measures the speakers, and headphones
                 // are the one thing that must not be in the path while it does.
@@ -1952,11 +2092,13 @@ Panel {
             bordered: true
             selected: true
             focusable: true
-            enabled: !service.busy && root.sinkIndex >= 0 && root.micIndex >= 0
+            enabled: !service.busy && !service.positionSession && root.canMeasure && root.sinkIndex >= 0 && root.micIndex >= 0
             onClicked: {
               var sink = service.sinks[root.sinkIndex]
               var mic = service.microphones[root.micIndex]
-              service.measure(sink.name, mic.name, root.selectedChannelValue(), root.options(), true)
+              service.measure(sink.name, mic.name, root.selectedChannelValue(), root.options(), true,
+                              root.threePositions && mic.internal === false)
+              root.threePositions = false
             }
           }
 
@@ -1964,7 +2106,10 @@ Panel {
             textFormat: Text.PlainText
             width: parent.width
             text: service.error !== "" ? service.error
-              : "Measures the speakers with the microphone and corrects their sound. Keep the room quiet for about 30 seconds; the result installs itself when the measurement passes."
+              : !root.canMeasure ? "Install the required packages at the top of the panel first."
+              : (root.threePositions && !root.selectedMicIsInternal()) || service.positionSession
+                ? "Each position takes about 30 seconds. Only the combined result will play."
+              : "First the microphone level is checked, then six sweeps play. Keep the room quiet for about 30 seconds."
             // A failure is said here as well as under the header: whoever
             // pressed the button above is looking at this line, and the header
             // is a screen further up.
@@ -2012,50 +2157,6 @@ Panel {
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             wrapMode: Text.WordWrap
-          }
-
-          Column {
-            width: parent.width
-            spacing: Style.space(6)
-
-            // Measuring needs numpy and scipy, which Omarchy does not ship.
-            // Without them everything here works except the one thing the
-            // plugin is for, so it is offered rather than discovered by
-            // pressing Calibrate and getting an error.
-            Column {
-              width: parent.width
-              spacing: Style.space(6)
-              visible: !!(service.status.measurementSupport
-                && service.status.measurementSupport.available === false)
-
-              Text {
-                textFormat: Text.PlainText
-                width: parent.width
-                text: "This machine is missing "
-                  + (service.status.measurementSupport
-                      ? (service.status.measurementSupport.missing || []).join(", ")
-                      : "")
-                  + ". They come from Omarchy's own packages, not the AUR. The panel "
-                  + "and an existing calibration work without them; measuring does not."
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                wrapMode: Text.WordWrap
-              }
-
-              Button {
-                width: parent.width
-                bordered: true
-                iconText: "󰄠"
-                text: "Install measurement support"
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                enabled: !service.busy
-                onClicked: service.installMeasurementSupport()
-              }
-
-              PanelSeparator { foreground: root.foreground }
-            }
           }
 
           Column {
@@ -2337,10 +2438,11 @@ Panel {
               onPicked: function(value) { root.channelTrimMode = value }
             }
             ActionRow {
-              visible: root.refitPending() && root.hasMeasurement()
+              visible: (root.refitPending() || root.canUpgradeBass) && root.hasMeasurement()
               width: parent.width
               icon: "󰑓"
-              label: service.busy && service.phase === "refit" ? "Refitting…" : "Refit with these settings"
+              label: service.busy && service.phase === "refit" ? "Refitting…"
+                : root.canUpgradeBass ? "Refit with bass protection" : "Refit with these settings"
               description: "Fits your last measurement again and plays it; what plays now stays in the list"
               enabled: !service.busy
               onClicked: service.refit(root.options())
@@ -2363,18 +2465,19 @@ Panel {
               icon: "󰄾"
               label: service.busy && service.phase === "verify" ? "Checking…" : "Check the calibration"
               description: root.checkDescription()
-              enabled: !service.busy && root.calibrationMicrophoneConnected()
+              enabled: !service.busy && root.canMeasure && root.calibrationMicrophoneConnected()
               onClicked: service.verify()
             }
             ActionRow {
-              visible: service.status.verification !== undefined
+              visible: !root.spatialProfile && service.status.verification !== undefined
                 && service.status.verification !== null
                 && service.status.verification.stale === false
+                && service.status.verification.verdict !== "inconclusive"
                 && service.status.enabled && !service.status.bypass
               width: parent.width
               icon: "󰁨"
               label: service.busy && service.phase === "refine" ? "Improving…" : "Improve from the check"
-              description: "Feed what the check measured back in, fit again, and play the result"
+              description: "Keep the mic still. Up to six new sweeps play. Only a verified improvement is kept."
               enabled: !service.busy
               onClicked: service.refine()
             }
@@ -2410,20 +2513,21 @@ Panel {
                 icon: "󰖟"
                 readonly property string sharedUrl: String((service.registry || {}).shared_url || "")
                 readonly property bool asking: service.shareStatus !== null && service.shareStatus.state === "confirm"
-                label: service.busy && service.phase === "share" ? "Sharing…"
+                label: service.busy && service.phase === "share" ? (service.shareUploading ? "Sharing…" : "Checking the account…")
                   : sharedUrl !== "" ? "Shared with everyone  ·  open its page"
                   : asking && !root.shareFromStep
-                    ? (service.shareStatus.one_press === true ? "Yes, share it" : "Yes, copy it and open the form")
+                    ? root.shareAgreeLabel()
                   : "Share with everyone"
                 readonly property var reg: service.registry || ({})
-                description: sharedUrl !== ""
+                description: asking && !root.shareFromStep && sharedUrl === "" ? root.shareConfirmText()
+                  : sharedUrl !== ""
                   ? "Others with " + String((service.status.hardware || {}).label || "this machine") + " find it in their panel"
                   : (reg.share_score !== null && reg.share_score !== undefined
                       ? "It would rate " + root.scoreBand(reg.share_score) + ", " + Number(reg.share_score) + " of 100"
                         + (reg.share_checked ? "" : "; check the calibration first and it scores higher")
                       : "For everyone with " + String((service.status.hardware || {}).label || "this machine"))
                     + (reg.share_replaces === true ? "  ·  replaces your earlier upload" : "")
-                enabled: !service.busy
+                enabled: !service.busy && (sharedUrl !== "" || !root.checkFailed)
                 onClicked: {
                   if (sharedUrl !== "") { service.openRegistryPage(sharedUrl); return }
                   var confirmed = asking && !root.shareFromStep
@@ -2431,15 +2535,13 @@ Panel {
                   service.share(confirmed)
                 }
               }
-              Text {
-                textFormat: Text.PlainText
+              ActionRow {
                 visible: !root.shareFromStep && service.shareStatus !== null && service.shareStatus.state === "confirm"
                 width: parent.width
-                text: root.shareConfirmText()
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                wrapMode: Text.WordWrap
+                icon: "󰅖"
+                label: "Do not share"
+                enabled: !service.busy
+                onClicked: service.declineShare()
               }
               Text {
                 textFormat: Text.PlainText
@@ -2571,6 +2673,18 @@ Panel {
               }
             }
 
+
+            Text {
+              textFormat: Text.PlainText
+              visible: !!(service.proposal && service.proposal.quality && service.proposal.quality.accepted
+                && (service.proposal.microphone || {}).internal === true)
+              width: parent.width
+              text: "The built-in microphone is all you need. An external one can refine the result further."
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
 
             Column {
               visible: root.issueLines().length > 0

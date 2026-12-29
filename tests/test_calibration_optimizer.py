@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 
+import contextlib
 import os
 import stat
 import subprocess
@@ -9,6 +10,7 @@ from unittest import mock
 import importlib.util
 import inspect
 import tempfile
+import time
 import json
 from pathlib import Path
 
@@ -33,6 +35,7 @@ from calibration_optimizer import (  # noqa: E402
     bypass_level_match_db,
     estimate_channel_trim,
     refinement_residual,
+    forecast_refinement, compare_checks,
     verification_report,
     MAKEUP_CAP_DB,
     estimate_highpass,
@@ -41,6 +44,7 @@ from calibration_optimizer import (  # noqa: E402
     pleasant_in_room_target,
     optimize_peq,
 )
+from calibration_dsp import perceptual_smooth  # noqa: E402
 
 _helper_spec = importlib.util.spec_from_file_location(
     "speaker_calibrate", Path(__file__).resolve().parents[1] / "speaker-calibrate.py"
@@ -70,11 +74,13 @@ class CalibrationOptimizerTests(unittest.TestCase):
                     "output_channel": "left",
                     "response_db": response.tolist(),
                     "uncertainty_db": uncertainty_curve.tolist(),
+                    "harmonic_bands_db": {"bass": -50.0},
                 },
                 {
                     "output_channel": "right",
                     "response_db": right.tolist(),
                     "uncertainty_db": uncertainty_curve.tolist(),
+                    "harmonic_bands_db": {"bass": -50.0},
                 },
             ],
         }
@@ -144,6 +150,180 @@ class CalibrationOptimizerTests(unittest.TestCase):
         for item in result["filters"]:
             if item["frequency_hz"] <= highpass["frequency_hz"]:
                 self.assertLessEqual(item["gain_db"], 0.0, item)
+
+    def test_harmonic_limits_apply_to_all_variants_and_only_affected_boosts(self):
+        from calibration_optimizer import _boost_decision
+        f = self.frequencies
+        m = self.measurement(self.rolled_off(250))
+        m["channels"][1]["harmonic_bands_db"] = {"bass": -15.0}
+        result = optimize_peq(m, "neutral", internal_mic=False, bass="full")
+        # The shelf is the listener's own choice: distortion read at full
+        # volume leaves it whole, and only decides what stays of it there.
+        self.assertEqual(result["bass_protection"]["shelf_cap_db"], 3.0)
+        self.assertEqual(result["bass_protection"]["taper_floor"], 0.25)
+        for name, variant in result["variants"].items():
+            if name.startswith("full/"):
+                self.assertEqual(variant["bass_shelf"]["gain_db"], 3.0)
+            else:
+                self.assertIsNone(variant["bass_shelf"])
+        def allowed(center):
+            return _boost_decision(center, f, np.full_like(f, 3), np.ones_like(f),
+                                   140, {"bass": -19})["permitted"]
+        self.assertFalse(allowed(300))  # tuning window reaches the affected band
+        self.assertTrue(allowed(1000))
+
+    def test_incomplete_bass_evidence_blocks_low_boosts_but_not_the_shelf(self):
+        measurement = self.measurement(self.rolled_off(250))
+        measurement["channels"][1]["harmonic_bands_db"].clear()
+        result = optimize_peq(measurement, "neutral", internal_mic=True, bass="full")
+        self.assertFalse(result["measurement_evidence"]["bass_complete"])
+        self.assertLess(result["measurement_evidence"]["trusted_percent"], 100)
+        self.assertEqual(result["bass_shelf"]["gain_db"], 3.0)
+        for option, variant in result["variants"].items():
+            if option.startswith("full/"):
+                self.assertEqual(variant["bass_shelf"]["gain_db"], 3.0)
+        self.assertTrue(all(d["harmonic_allowance"] == 0 for d in result["boost_decisions"]
+                            if d["center_hz"] <= 250))
+
+    def test_the_shelf_gives_way_only_to_clear_distortion(self):
+        from calibration_optimizer import shelf_allowance
+        # A Slimbook Executive 14 with a USB microphone: no bass reading, and
+        # 10 percent in the band above it.
+        self.assertGreater(shelf_allowance({"low_mid": -19.62, "mid": -27.6}, 423.8), 0.95)
+        self.assertEqual(shelf_allowance({}, 424), 1.0)
+        self.assertEqual(shelf_allowance({"bass": -27.5}, 424), 1.0)
+        self.assertAlmostEqual(shelf_allowance({"bass": -15}, 424), 0.5)
+        self.assertEqual(shelf_allowance({"bass": -9}, 424), 0.0)
+        self.assertEqual(shelf_allowance({"mid": -5}, 424), 1.0)   # above the shelf
+
+    def test_the_shelf_keeps_half_its_lift_at_full_volume(self):
+        fit = optimize_peq(self.measurement(self.rolled_off(250)), "neutral",
+                           internal_mic=False, bass="full")
+        gains = [speaker_calibrate.dynamic_bass_controls(fit, volume)["bs_l:Gain"]
+                 for volume in (-20.0, -3.0, -1.5, 0.0)]
+        self.assertEqual(gains, [3.0, 3.0, 2.25, 1.5])
+
+    def shelf_gains(self, harmonics, volumes=(-20.0, -3.0, -1.5, 0.0)):
+        measurement = self.measurement(self.rolled_off(250))
+        for channel in measurement["channels"]:
+            channel["harmonic_bands_db"] = dict(harmonics)
+        fit = optimize_peq(measurement, "neutral", internal_mic=True, bass="full")
+        return [speaker_calibrate.dynamic_bass_controls(fit, volume)["bs_l:Gain"] for volume in volumes]
+
+    def test_distortion_measured_at_full_volume_only_takes_lift_away_there(self):
+        # A Slimbook Executive 14, three calibrations in one afternoon: the
+        # same speakers read 16, 17 and 43 percent with the sweep at another
+        # level.  What you hear at an ordinary volume is the same 3 dB each time.
+        for low_mid, at_full_volume in ((-18.04, 1.206), (-15.46, 0.819), (-14.39, 0.659), (-7.3, 0.0)):
+            with self.subTest(low_mid):
+                gains = self.shelf_gains({"low_mid": low_mid, "mid": -32.5})
+                self.assertEqual(gains[:2], [3.0, 3.0])
+                self.assertAlmostEqual(gains[3], at_full_volume, places=2)
+                self.assertTrue(gains[3] <= gains[2] <= 3.0, gains)
+
+    def test_the_shelf_never_drives_distorting_speakers_harder_than_full_volume_does(self):
+        # Volume plus lift, in the band the shelf lifts: with nothing left at
+        # full volume it stays at or under what full volume plays without it.
+        volumes = (-6.0, -3.0, -2.0, -1.0, 0.0)
+        for volume, gain in zip(volumes, self.shelf_gains({"low_mid": -8.0}, volumes)):
+            self.assertLessEqual(volume + gain, 0.001, (volume, gain))
+
+    def test_unreliable_capture_changes_the_trusted_fraction(self):
+        m = self.measurement(self.rolled_off(250), uncertainty=3)
+        fit = optimize_peq(m, "neutral", internal_mic=False)
+        self.assertEqual(fit["measurement_evidence"]["trusted_percent"], 0)
+        m = self.measurement(self.rolled_off(250))
+        m["level_search"] = {"linearity": {"verdict": "compressed"}}
+        fit = optimize_peq(m, "neutral", internal_mic=False, bass="full")
+        self.assertEqual(fit["measurement_evidence"]["trusted_percent"], 0)
+        self.assertEqual(fit["bass_shelf"]["gain_db"], 0)
+        self.assertFalse(any(d["permitted"] for d in fit["boost_decisions"]))
+
+    def test_dynamic_shelf_is_independent_of_loudness_and_modeled_for_checks(self):
+        h = speaker_calibrate
+        m = self.measurement(self.rolled_off(250))
+        fit = optimize_peq(m, "neutral", internal_mic=True, bass="full")
+        profile = {"fit": fit, "measurement": m, "loudness_compensation": "off"}
+        self.assertTrue(h.needs_volume_tracker(profile))
+        for volume, gain in ((-18, 3), (-3, 3), (-1.5, 2.25), (0, 1.5), (3, 1.5)):
+            controls = h.graph_controls(fit, sink_volume_db=volume)
+            self.assertEqual(controls["bs_l:Gain"], gain)
+            self.assertEqual(controls["bs_r:Gain"], gain)
+            self.assertEqual(controls["loudcomp:enabled"], 0)
+            self.assertEqual(controls["limiter:g_in"], fit["input_gain_linear"])
+        with mock.patch.object(h, "np", np, create=True):
+            checked = h.fit_at_shelf_fraction(profile, 0)
+        np.testing.assert_allclose(checked["predicted_response_db"],
+                                   fit["variants"]["normal/protected"]["predicted_response_db"], atol=0.002)
+        self.assertEqual(fit["bass_shelf"]["gain_db"], 3)
+        self.assertFalse(h.needs_volume_tracker({"fit": dict(fit, bass_shelf=None)}))
+
+    def shouting_midrange(self):
+        """Small speakers: no bass, and a midrange hump the fit has to cut deeply."""
+        response = self.rolled_off(300, slope_db_per_octave=18.0)
+        return response + 16.0 * np.exp(-0.5 * (np.log2(self.frequencies / 1000.0) / 0.45) ** 2)
+
+    def obedient_check(self, profile, fraction):
+        """A check of speakers that do exactly what the filters ask, against both predictions."""
+        h = speaker_calibrate
+        with mock.patch.object(h, "np", np, create=True):
+            checked = h.fit_as_checked(profile, fraction)
+            stored = h.fit_at_shelf_fraction(profile, fraction)
+        level = profile["measurement"].get("positions", {}).get(
+            "center_level_dbfs", profile["measurement"]["level_dbfs"])
+        heard = np.asarray(level) + np.asarray(stored["correction_response_db"])
+        return [verification_report(self.frequencies, heard, None, fit, self.frequencies)
+                for fit in (checked, dict(stored, measured_smoothed_db=checked["measured_smoothed_db"]))]
+
+    def test_a_check_of_speakers_that_obey_the_filters_reads_on_plan(self):
+        m = self.measurement(self.shouting_midrange())
+        fit = optimize_peq(m, "neutral", internal_mic=False)
+        self.assertLess(min(fit["correction_response_db"]), -6.0)
+        exact, as_fitted = self.obedient_check({"fit": fit, "measurement": m}, 1)
+        self.assertEqual(exact["verdict"], "pass", exact["notes"])
+        self.assertLess(exact["model_error_db"]["rms"], 0.05)
+        self.assertAlmostEqual(exact["target_error_db"]["planned"],
+                               exact["target_error_db"]["measured"], delta=0.02)
+        # The fit's own prediction corrects the smoothed measurement, where
+        # the hump still spills over its neighbours: the same obedient
+        # speakers read more than a decibel off that plan.
+        self.assertGreater(as_fitted["model_error_db"]["rms"], 1.0)
+        self.assertGreater(abs(as_fitted["target_error_db"]["planned"]
+                               - as_fitted["target_error_db"]["measured"]), 0.3)
+
+    def test_the_plan_of_a_check_follows_the_shelf_that_was_audible(self):
+        m = self.measurement(self.shouting_midrange())
+        fit = optimize_peq(m, "neutral", internal_mic=False, bass="full")
+        self.assertGreater(fit["bass_shelf"]["gain_db"], 1.0)
+        for fraction in (0.25, 1):
+            exact, _ = self.obedient_check({"fit": fit, "measurement": m}, fraction)
+            self.assertLess(exact["model_error_db"]["rms"], 0.05, fraction)
+
+    def test_a_center_check_is_planned_from_the_center_measurement(self):
+        h = speaker_calibrate
+        m = self.measurement(self.shouting_midrange())
+        fit = optimize_peq(m, "neutral", internal_mic=False)
+        center = np.asarray(m["level_dbfs"]) + 3.0 * np.sin(np.log2(self.frequencies / 80.0))
+        m["positions"] = {"order": ["center", "left", "right"], "center_level_dbfs": center.tolist()}
+        profile = {"fit": fit, "measurement": m}
+        with mock.patch.object(h, "np", np, create=True):
+            checked = h.fit_as_checked(profile, 1)
+        np.testing.assert_allclose(checked["measured_smoothed_db"],
+                                   perceptual_smooth(self.frequencies, center))
+        exact, _ = self.obedient_check(profile, 1)
+        self.assertLess(exact["model_error_db"]["rms"], 0.05)
+
+    def test_a_profile_without_its_raw_measurement_keeps_the_stored_plan(self):
+        h = speaker_calibrate
+        m = self.measurement(self.shouting_midrange())
+        fit = optimize_peq(m, "neutral", internal_mic=False)
+        for level in (None, m["level_dbfs"][:-1], [float("nan")] * self.frequencies.size):
+            bare = {key: value for key, value in m.items() if key != "level_dbfs"}
+            if level is not None:
+                bare["level_dbfs"] = level
+            with mock.patch.object(h, "np", np, create=True):
+                checked = h.fit_as_checked({"fit": fit, "measurement": bare}, 1)
+            self.assertEqual(checked["predicted_response_db"], fit["predicted_response_db"])
 
     def test_full_bass_adds_a_paid_for_shelf_at_the_knee(self):
         response = np.full(self.frequencies.size, -30.0)
@@ -725,6 +905,13 @@ class VerificationTests(unittest.TestCase):
         self.assertNotIn("treble", report["model_error_db"]["bands"])
         self.assertIn("low mid", report["model_error_db"]["bands"])
 
+    def test_noise_cannot_earn_a_pass_or_trigger_refinement(self):
+        report = self.report(self.predicted, snr=np.zeros_like(self.frequencies))
+        self.assertEqual(report["verdict"], "inconclusive")
+        self.assertEqual(report["analysed_points"], 0)
+        self.assertFalse(any(report["usable"]))
+        np.testing.assert_array_equal(refinement_residual(report, self.frequencies), 0)
+
     def test_the_high_pass_region_is_never_judged(self):
         report = verification_report(
             self.frequencies, self.predicted, None,
@@ -810,6 +997,22 @@ class RawMeasurementTests(unittest.TestCase):
         self.assertEqual(applied[1], {"hb_out_l:Mult": 2.830895, "hb_out_r:Mult": 2.830895,
                                       "hb_out_l:Add": -1.415448, "hb_out_r:Add": -1.415448})
 
+    def test_check_refuses_an_unreadable_or_partially_muted_graph(self):
+        h = speaker_calibrate
+        apply = mock.Mock(side_effect=[False, True])
+        with mock.patch.multiple(h, service_active=lambda: True, tuning_node_id=lambda: 7,
+                                 live_controls=lambda node: {}, apply_controls_live=apply):
+            with self.assertRaisesRegex(ValueError, "Cannot read"):
+                with h.added_sound_silenced():
+                    self.fail("A check cannot trust an unreadable graph")
+            apply.assert_not_called()
+            live = {"hb_out_l:Mult": 2.0, "hb_out_r:Mult": 2.0}
+            with mock.patch.object(h, "live_controls", return_value=live):
+                with self.assertRaisesRegex(ValueError, "disable playback effects"):
+                    with h.added_sound_silenced():
+                        self.fail("A partial update cannot be measured")
+                apply.assert_called_with(live)
+
     def test_nothing_is_muted_when_nothing_is_inventing_sound(self):
         module = speaker_calibrate
         saved = {name: getattr(module, name) for name in (
@@ -861,6 +1064,129 @@ class RefinementTests(unittest.TestCase):
                                if uncertainty is None else uncertainty).tolist(),
             "usable": (np.ones(size, dtype=bool) if usable is None else usable).tolist(),
         }
+
+    def test_smoothing_does_not_fill_unmeasured_gaps(self):
+        usable = (self.frequencies < 1100) | (self.frequencies > 1600)
+        residual = refinement_residual(self.check(self.error, usable=usable), self.frequencies)
+        np.testing.assert_array_equal(residual[~usable], 0)
+
+    def acoustic(self, response):
+        return dict(self.check(response), measurement_quality={"accepted": True},
+                    stale=False, verdict="pass", speaker_volume_db=-9,
+                    target_db=np.zeros_like(response).tolist())
+
+    def test_comparison_uses_one_target_and_ignores_level(self):
+        old = self.acoustic(self.error)
+        trial = self.acoustic(self.error * 0.6 + 9.0)
+        trial["target_db"] = self.error.tolist()
+        self.assertTrue(compare_checks(old, trial)["improved"])
+        self.assertTrue(compare_checks(self.acoustic(self.error * 0.6), old)["worse"])
+        self.assertFalse(compare_checks(old, self.acoustic(self.error - 3))["improved"])
+        regression = self.acoustic(np.where(self.frequencies < 300, 2.0, 0.0))
+        self.assertTrue(compare_checks(old, regression)["band_regression"])
+        self.assertFalse(compare_checks(old, regression)["improved"])
+
+    def test_comparison_rejects_unreliable_or_unmatched_checks(self):
+        old = self.acoustic(self.error)
+        trial = self.acoustic(self.error * 0.6)
+        for change in (dict(stale=True), dict(speaker_volume_db=-15),
+                       dict(usable=(self.frequencies > 1200).tolist()),
+                       dict(measurement_quality={"accepted": False}),
+                       dict(level_search={"linearity": {"verdict": "compressed"}}),
+                       dict(frequency_hz=[800]), dict(verdict="inconclusive")):
+            self.assertIsNone(compare_checks(old, dict(trial, **change)))
+
+    def test_checks_whose_sweeps_played_at_different_levels_are_not_compared(self):
+        # A Slimbook: one check at -13 dBFS, the next at -24 with 8 dB more
+        # microphone gain, and its noisier bass read as a regression.
+        old = dict(self.acoustic(self.error), level_search={"selected_level_dbfs": -13.0})
+        trial = self.acoustic(self.error * 0.6)
+        self.assertIsNone(compare_checks(old, dict(trial, level_search={"selected_level_dbfs": -24.0})))
+        self.assertIsNone(compare_checks(dict(trial, level_search={"selected_level_dbfs": -24.0}), old))
+        self.assertIsNone(compare_checks(old, dict(trial, level_search={"selected_level_dbfs": float("nan")})))
+        self.assertTrue(compare_checks(old, dict(trial, level_search={"selected_level_dbfs": -11.2}))["improved"])
+        # A check from before the level was kept is compared as it always was.
+        self.assertTrue(compare_checks(old, dict(trial, level_search={}))["improved"])
+        self.assertTrue(compare_checks(old, dict(trial, level_search={"selected_level_dbfs": True}))["improved"])
+
+    def test_live_trial_restores_controls_and_only_commits_a_real_improvement(self):
+        h = speaker_calibrate
+        original = {"speaker": {"name": "alsa_output.test"}, "microphone": {"name": "mic"}}
+        trial = dict(original, fit={}, measurement={"refinement": {}})
+        controls = mock.Mock(return_value=True)
+        measured = mock.Mock()
+        install = mock.Mock()
+        proposal = mock.Mock()
+        with (tempfile.TemporaryDirectory() as folder, mock.patch.multiple(
+                h, create=True, DATA=Path(folder), VERIFICATION=Path(folder)/"verification.json",
+                load_profile=lambda path: original, refine_from_check=lambda persist: trial,
+                load_verification=lambda: self.acoustic(self.error), compare_checks=compare_checks,
+                speakers_at_base=lambda sinks: contextlib.nullcontext(),
+                compare_state=lambda: {"bypass": False}, graph_kind=lambda: "calibrator",
+                running_target=lambda: "alsa_output.test", service_active=lambda: True,
+                sink_volume_db=lambda sink: -9, refuse_playing_speakers=lambda sinks: None,
+                graph_controls=lambda *args, **kwargs: {"gain": 2}, tuning_node_id=lambda: 4,
+                live_controls=lambda node: {"gain": 1}, apply_controls_live=controls,
+                measure_check=measured, install_now=install, save_proposal=proposal)):
+            measured.side_effect = ValueError("mic disconnected")
+            with self.assertRaisesRegex(ValueError, "mic disconnected"):
+                h.verified_refinement()
+            self.assertEqual(controls.call_args_list, [mock.call({"gain": 2}), mock.call({"gain": 1})])
+            measured.side_effect = None
+            measured.return_value = self.acoustic(1.3 * self.error)
+            self.assertTrue(h.verified_refinement()["unchanged"])
+            controls.assert_called_with({"gain": 1})
+            install.assert_not_called()
+            proposal.assert_not_called()
+            self.assertFalse(h.VERIFICATION.exists())
+            measured.return_value = self.acoustic(0.5 * self.error)
+            accepted = h.verified_refinement()
+            self.assertTrue(accepted["measurement"]["refinement"]["verified"]["improved"])
+            install.assert_called_once_with(accepted)
+            proposal.assert_called_once_with(accepted)
+            self.assertEqual(json.loads(h.VERIFICATION.read_text()), measured.return_value)
+
+    def test_forecast_uses_only_the_change_in_eq_on_the_measured_grid(self):
+        resonance = np.where(self.frequencies > 3000, 4.0, 0.0)
+        check = dict(self.check(resonance), target_db=np.zeros_like(resonance))
+        grid = self.frequencies[::2]
+        current = {"correction_response_db": np.full_like(grid, -3.0)}
+        def forecast(delta):
+            candidate = {"correction_response_db": current["correction_response_db"] + delta}
+            return forecast_refinement(check, grid, current, candidate)
+        self.assertIsNone(forecast(0.0))
+        self.assertIsNone(forecast(4.0))  # A volume change cannot improve the shape.
+        self.assertIsNone(forecast(resonance[::2]))
+        self.assertIsNone(forecast(-0.02 * resonance[::2]))
+        result = forecast(-resonance[::2])
+        self.assertLess(result["projected_db"], 0.4)
+        self.assertGreater(result["before_db"], 1.0)
+        # An improved average cannot buy a new problem in the bass.
+        self.assertIsNone(forecast(-resonance[::2] + np.where(grid < 250, 2.0, 0.0)))
+
+    def test_refinement_compares_both_steps_and_only_saves_the_winner(self):
+        h = speaker_calibrate
+        profile = {"measurement": {"frequency_hz": self.frequencies.tolist()},
+                   "microphone": {}, "speaker": {}, "fit": {}}
+        check = dict(self.check(self.error), measurement_quality={"accepted": True})
+        def trial(sink, mic, channel, voicing, measurement, *args, persist):
+            self.assertFalse(persist)
+            return {"measurement": measurement, "fit": {"optimizer_success": True}}
+        with (mock.patch.object(h, "load_profile", return_value=profile),
+              mock.patch.object(h, "load_verification", return_value=check),
+              mock.patch.object(h, "profile_from_measurement", side_effect=trial),
+              mock.patch.object(h, "load_dsp"),
+              mock.patch.object(h, "np", np, create=True),
+              mock.patch.object(h, "refinement_residual", return_value=self.error, create=True),
+              mock.patch.object(h, "apply_refinement", side_effect=lambda m, r: dict(m), create=True),
+              mock.patch.object(h, "forecast_refinement", create=True) as forecast,
+              mock.patch.object(h, "save_proposal") as save):
+            forecast.side_effect = [None, None, {"projected_db": 1.1}, {"projected_db": 1.4}]
+            self.assertTrue(h.refine_from_check()["unchanged"])
+            save.assert_not_called()
+            best = h.refine_from_check()
+            save.assert_called_once_with(best)
+            self.assertEqual(best["measurement"]["refinement"]["step_fraction"], 0.5)
 
     def test_the_residual_follows_what_the_check_saw(self):
         residual = refinement_residual(self.check(self.error), self.frequencies)
@@ -1111,6 +1437,7 @@ class StartupCostTests(unittest.TestCase):
             f"spec = importlib.util.spec_from_file_location('sc', {self.HELPER!r});"
             "module = importlib.util.module_from_spec(spec);"
             "spec.loader.exec_module(module);"
+            "module.LIMITER_PROBE = module.Path(module.__file__);"  # stand in for the installed file
             "module.load_dsp();"
             "print('numpy' in sys.modules, callable(module.optimize_peq), module.SweepSpec().rate)"
         )
@@ -1140,6 +1467,26 @@ class LoudnessCompensationTests(unittest.TestCase):
         import math
         return (controls["loudcomp:volume"]
                 + 20 * math.log10(controls["limiter:g_in"] / base_gain))
+
+    def test_volume_with_decimal_commas(self):
+        reading = ("Volume: front-left: 46261 / 71% / -9,08 dB, "
+                   "front-right: 36044 / 55% / -15,58 dB")
+        self.assertAlmostEqual(speaker_calibrate.parse_sink_volume_db(reading), -9.08)
+
+    def test_check_removes_only_the_makeup_that_was_applied(self):
+        helper = speaker_calibrate
+        for volume in (-9.08, -3.0, 0.0):
+            with self.subTest(volume=volume):
+                running = helper.loudness_controls(volume, True, 1.188502)
+                with (mock.patch.object(helper, "service_active", return_value=True),
+                      mock.patch.object(helper, "tuning_node_id", return_value=7),
+                      mock.patch.object(helper, "live_controls", return_value=running),
+                      mock.patch.object(helper, "apply_controls_live", return_value=True) as apply):
+                    with helper.added_sound_silenced():
+                        quiet = apply.call_args.args[0]
+                        self.assertEqual(quiet["loudcomp:enabled"], 0)
+                        self.assertAlmostEqual(quiet["limiter:g_in"], 1.188502, places=5)
+                    self.assertEqual(apply.call_args.args[0], running)
 
     def test_the_volume_is_read_from_what_pactl_prints(self):
         # The number and its unit are separate words, and every channel is
@@ -1466,6 +1813,14 @@ class MeasurementSupportTests(unittest.TestCase):
         for package in support["missing"]:
             self.assertIn(package, support["command"])
 
+    def test_rtkit_is_offered_without_blocking_measurement(self):
+        with mock.patch.object(speaker_calibrate, "RTKIT_PROBE") as probe:
+            probe.exists.return_value = False
+            support = speaker_calibrate.measurement_support()
+        self.assertEqual(support["recommended"], ["rtkit"])
+        self.assertNotIn("rtkit", support["missing"])
+        self.assertIn("rtkit", support["command"].split())
+
     def test_the_limiter_package_is_checked_by_its_own_file(self):
         # It is not a Python module, so importing proves nothing about it.
         self.assertTrue(str(speaker_calibrate.LIMITER_PROBE).endswith(".ttl"))
@@ -1473,7 +1828,7 @@ class MeasurementSupportTests(unittest.TestCase):
         present = speaker_calibrate.LIMITER_PROBE.exists()
         self.assertEqual("lsp-plugins-lv2" not in support["missing"], present)
 
-    def test_available_matches_what_can_actually_be_imported(self):
+    def test_available_requires_the_python_modules_and_the_limiter(self):
         support = speaker_calibrate.measurement_support()
         try:
             import numpy  # noqa: F401
@@ -1481,8 +1836,9 @@ class MeasurementSupportTests(unittest.TestCase):
             importable = True
         except Exception:
             importable = False
-        self.assertEqual(support["available"], importable)
-        self.assertEqual(support["missing"] == [], importable)
+        ready = importable and speaker_calibrate.LIMITER_PROBE.exists()
+        self.assertEqual(support["available"], ready)
+        self.assertEqual(support["missing"] == [], ready)
 
     def test_measuring_without_it_explains_itself(self):
         # A press of Calibrate on a fresh machine used to end in an ImportError
@@ -2002,7 +2358,9 @@ class LevelVariantTests(CalibrationOptimizerTests):
         measurement["frequency_hz"] = self.frequencies.tolist()
         profile = {"fit": {k: v for k, v in fit.items() if k != "variants"}, "measurement": measurement,
                    "bass": "full", "loudness": "matched", "safety": {}}
-        computed = speaker_calibrate.level_variant_for(profile, "normal", "protected")
+        with mock.patch.object(speaker_calibrate, "LIMITER_PROBE") as limiter:
+            limiter.exists.return_value = True
+            computed = speaker_calibrate.level_variant_for(profile, "normal", "protected")
         stored = fit["variants"]["normal/protected"]
         for field in ("headroom_db", "makeup_db", "net_input_gain_db", "input_gain_linear"):
             self.assertAlmostEqual(computed[field], stored[field], places=2, msg=field)
@@ -2369,6 +2727,21 @@ class TrackerRampTests(unittest.TestCase):
         self.tracker.node = 7
         self.tracker.input_gain = 1.0
 
+    def test_shelf_tracks_with_compensation_off(self):
+        self.tracker.fit = {"bass_protection": {"shelf_cap_db": 2.4}, "bass_shelf": {"gain_db": 2.4}}
+        self.tracker.compensation = False
+        self.helper.dynamic_bass_controls = speaker_calibrate.dynamic_bass_controls
+        with mock.patch.object(self.module.time, "sleep"):
+            self.tracker.apply(-10)
+            self.tracker.apply(0)
+        gains = [c["bs_l:Gain"] for _, c in self.helper.writes]
+        self.assertEqual(gains, sorted(gains, reverse=True))
+        self.assertGreater(len(gains), 2)
+        self.assertEqual((gains[0], gains[-1]), (2.4, 0))
+        for _, controls in self.helper.writes:
+            self.assertEqual(controls["bs_l:Gain"], controls["bs_r:Gain"])
+            self.assertEqual(controls.get("loudcomp:enabled", 0), 0)
+
     def test_the_first_level_is_applied_in_one_write(self):
         with mock.patch.object(self.module.time, "sleep"):
             self.assertTrue(self.tracker.apply(-20.0))
@@ -2412,6 +2785,196 @@ class TrackerRampTests(unittest.TestCase):
             self.assertFalse(self.tracker.watch())  # the subscription ended
         self.assertEqual(followed, [True])
 
+    def test_a_stop_ends_the_wait_for_the_next_volume_change(self):
+        import threading
+        # A subscription on which nothing ever happens, as on a machine whose
+        # volume nobody touches while the session is being closed.
+        quiet = subprocess.Popen(["/usr/bin/sleep", "30"], stdout=subprocess.PIPE, bufsize=0)
+        ended = []
+        with mock.patch.object(self.module.subprocess, "Popen", return_value=quiet):
+            watching = threading.Thread(target=lambda: ended.append(self.tracker.watch()), daemon=True)
+            watching.start()
+            deadline = time.monotonic() + 2.0
+            while self.tracker.events is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.tracker.stop()
+            watching.join(timeout=2.0)
+        try:
+            self.assertFalse(watching.is_alive(), "still waiting for a volume change after the stop")
+            self.assertIsNone(self.tracker.events)
+        finally:
+            quiet.kill()
+            quiet.wait()
+
+    def test_a_stop_that_came_before_the_subscription_does_not_wait_on_it(self):
+        class NeverRead:
+            terminated = False
+            class stdout:
+                @staticmethod
+                def readline():
+                    raise AssertionError("waited on a subscription after the stop")
+                @staticmethod
+                def close(): pass
+            def terminate(self): self.terminated = True
+            def wait(self, timeout=None): return 0
+            def kill(self): pass
+
+        subscription = NeverRead()
+        self.tracker.stop()
+        with mock.patch.object(self.module.subprocess, "Popen", return_value=subscription):
+            self.assertTrue(self.tracker.watch())
+        self.assertTrue(subscription.terminated)
+
+    def test_the_wait_before_a_retry_ends_at_a_stop(self):
+        with mock.patch.object(self.module, "RETRY_SECONDS", 0.3):
+            started = time.monotonic()
+            self.tracker.pause()
+            self.assertGreaterEqual(time.monotonic() - started, 0.25)
+        self.tracker.stop()
+        started = time.monotonic()
+        self.tracker.pause()
+        self.assertLess(time.monotonic() - started, 0.2)
+
+    def test_a_follower_that_cannot_reach_the_filter_still_stops_at_once(self):
+        import threading
+        self.tracker.wanted = lambda: True
+        self.tracker.follow_volume = lambda: False       # the filter is not there yet
+        running = threading.Thread(target=self.tracker.run, daemon=True)
+        running.start()
+        time.sleep(0.2)
+        self.tracker.stop()
+        running.join(timeout=1.0)
+        self.assertFalse(running.is_alive(), "slept its whole retry time after the stop")
+
+
+class FakeSession:
+    """A control session that records writes and can be told to refuse one."""
+
+    opened = 0
+
+    def __init__(self):
+        FakeSession.opened += 1
+        self.writes = []
+        self.closed = False
+        self.refuse_at = None
+
+    def write(self, node, controls):
+        if self.refuse_at is not None and len(self.writes) >= self.refuse_at:
+            return False
+        self.writes.append(dict(controls))
+        return True
+
+    def close(self):
+        self.closed = True
+
+
+class SessionHelper(FakeTrackerHelper):
+    """The helper as this version ships it: it can open a session."""
+
+    ControlSession = FakeSession
+
+
+class TrackerSessionTests(unittest.TestCase):
+    """A ramp goes through one session instead of a process per write."""
+
+    def setUp(self):
+        self.module = load_tracker()
+        FakeSession.opened = 0
+        self.tracker = self.module.Tracker(SessionHelper())
+        self.tracker.node = 7
+        self.tracker.input_gain = 1.0
+        self.tracker.applied_db = -8.0
+
+    def ramp(self, target):
+        with mock.patch.object(self.module.time, "sleep"):
+            return self.tracker.apply(target)
+
+    def test_volume_events_leave_bypass_alone(self):
+        self.tracker.helper.compare_state = lambda: {"bypass": True}
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertIsNone(self.tracker.applied_db)
+        self.assertEqual(FakeSession.opened, 0)
+
+    def test_dead_control_client_is_not_a_successful_write(self):
+        session = speaker_calibrate.ControlSession(["/usr/bin/false"])
+        try:
+            self.assertFalse(session.write(7, {"limiter:g_in": 1.0}))
+        finally:
+            session.close()
+
+    def test_a_ramp_goes_through_one_session_and_its_last_step_reports(self):
+        sessions = []
+        opened = FakeSession.__init__
+        with mock.patch.object(FakeSession, "__init__",
+                               lambda session: (opened(session), sessions.append(session))[0]):
+            self.assertTrue(self.ramp(-6.5))
+        expected = speaker_calibrate.loudness_ramp(
+            speaker_calibrate.loudness_controls(-8.0, True, 1.0),
+            speaker_calibrate.loudness_controls(-6.5, True, 1.0))
+        self.assertGreater(len(expected), 2)
+        self.assertEqual(len(sessions), 1)
+        # Every step is streamed, the one that stays included: a stream still
+        # working through its steps then ends on the same values.  That one
+        # also has an exit code behind it.
+        self.assertEqual(sessions[0].writes, expected)
+        self.assertEqual([controls for _, controls in self.tracker.helper.writes], expected[-1:])
+        self.assertEqual(self.tracker.applied_db, -6.5)
+
+    def test_a_second_level_reuses_the_open_session(self):
+        self.ramp(-6.5)
+        self.tracker.applied_db = -6.5
+        self.assertTrue(self.ramp(-5.0))
+        self.assertEqual(FakeSession.opened, 1)
+
+    def test_a_client_that_never_stops_talking_does_not_stall_or_fail_a_write(self):
+        # An interactive pw-cli prints every object that comes and goes on the
+        # bus.  Read between ramps only, that filled its pipe and the next
+        # volume change failed; waiting for it to go quiet never ended.
+        session = speaker_calibrate.ControlSession(["/usr/bin/yes", "remote 0 added global: id 71"])
+        try:
+            started = time.monotonic()
+            for _ in range(20):
+                self.assertTrue(session.write(7, {"limiter:g_in": 1.0}))
+            self.assertLess(time.monotonic() - started, 1.5)
+        finally:
+            session.close()
+
+    def test_one_write_alone_opens_no_session(self):
+        self.tracker.applied_db = None
+        self.assertTrue(self.ramp(-20.0))
+        self.assertEqual(FakeSession.opened, 0)
+        self.assertEqual(len(self.tracker.helper.writes), 1)
+
+    def test_a_last_step_that_is_refused_is_not_taken_as_applied(self):
+        self.tracker.helper.write_controls = lambda node, controls: False
+        self.assertFalse(self.ramp(-6.5))
+        self.assertIsNone(self.tracker.node)
+        self.assertEqual(self.tracker.applied_db, -8.0)
+
+    def test_a_volume_at_zero_is_a_level_like_any_other(self):
+        at_zero = speaker_calibrate.parse_sink_volume_db(
+            "Volume: front-left: 0 /   0% / -inf dB,   front-right: 0 /   0% / -inf dB")
+        self.assertEqual(at_zero, -120.0)
+        # Unchanged has to compare as unchanged, or every event writes the controls again:
+        # minus infinity less minus infinity is not a number, and not less than anything.
+        self.tracker.helper.sink_volume_db = lambda sink: at_zero
+        self.tracker.helper.VIRTUAL_SINK = "omarchy_speaker_tuning"
+        self.tracker.wanted = lambda: True
+        self.tracker.applied_db = None
+        self.assertTrue(self.tracker._follow_volume())
+        written = len(self.tracker.helper.writes)
+        self.assertEqual((self.tracker.applied_db, written), (-120.0, 1))
+        self.assertTrue(self.tracker._follow_volume())
+        self.assertEqual(len(self.tracker.helper.writes), written)
+
+    def test_a_refused_step_drops_the_session_and_reports_failure(self):
+        self.tracker.session = FakeSession()
+        self.tracker.session.refuse_at = 1
+        self.assertFalse(self.ramp(-6.5))
+        self.assertIsNone(self.tracker.session)
+        self.assertIsNone(self.tracker.node)
+        # The level was not taken, so the next move is applied from scratch.
+        self.assertEqual(self.tracker.applied_db, -8.0)
 
 
 class MicrophoneArchiveIdentityTests(unittest.TestCase):

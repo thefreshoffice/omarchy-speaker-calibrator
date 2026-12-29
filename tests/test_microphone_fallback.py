@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -71,6 +72,73 @@ class JackStateTests(unittest.TestCase):
             payload = speaker_calibrate.devices_payload()
         self.assertEqual([item["available"] for item in payload["microphones"]], [False, True])
         self.assertEqual([item["available"] for item in payload["sinks"]], [True])
+
+
+class PositionSessionTests(unittest.TestCase):
+    def setUp(self):
+        h = speaker_calibrate
+        self.data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.reading = {"quality": {"accepted": True}, "microphone_calibration": None}
+        self.capture = mock.Mock(side_effect=lambda *a, **k: dict(self.reading))
+        self.volume = mock.Mock(return_value=-9)
+        self.fit = mock.Mock(return_value={"complete": True})
+        self.combine = mock.Mock(return_value={"positions": True})
+        self.enterContext(mock.patch.multiple(
+            h, create=True, DATA=self.data, physical_sinks=lambda: [SINK],
+            microphones=lambda: [USB_MIC, ARRAY], capture_measurement=self.capture,
+            sink_volume_db=self.volume, correction_silenced=lambda: contextlib.nullcontext(True),
+            parse_mic_calibration=lambda path: None, load_dsp=lambda: None,
+            profile_from_measurement=self.fit, combine_position_measurements=self.combine,
+        ))
+
+    def measure(self, position, token=None, mic=USB_MIC):
+        return speaker_calibrate.calibrate_noninteractive(
+            SINK["name"], mic["name"], 0, "neutral", position=position, session=token)
+
+    def test_only_the_last_position_can_make_a_profile(self):
+        first = self.measure("center")
+        self.assertEqual(first["next_position"], "left")
+        token = first["session"]
+        with self.assertRaises(SystemExit):
+            self.measure("right", token)
+        with self.assertRaises(SystemExit):
+            self.measure("left", "old-session")
+        self.assertEqual(self.capture.call_count, 1)
+        self.volume.return_value = -6            # measured at base volume, so the user's may move
+        self.reading["quality"] = {"accepted": False, "failures": ["too noisy"]}
+        with self.assertRaisesRegex(SystemExit, "too noisy"):
+            self.measure("left", token)
+        self.reading["quality"] = {"accepted": True}
+        self.assertEqual(self.measure("left", token)["next_position"], "right")
+        self.fit.assert_not_called()
+        self.assertEqual(self.measure("right", token), {"complete": True})
+        self.assertEqual(len(self.combine.call_args.args[0]), 3)
+        self.fit.assert_called_once()
+        self.assertEqual(list(self.data.iterdir()), [])
+        with self.assertRaises(SystemExit):
+            self.measure("right", token)
+
+    def test_cancel_discards_only_the_pending_session_and_built_in_mics_are_refused(self):
+        with self.assertRaises(SystemExit):
+            self.measure("center", mic=ARRAY)
+        self.capture.assert_not_called()
+        token = self.measure("center")["session"]
+        with mock.patch("builtins.print"):
+            speaker_calibrate.dispatch(mock.Mock(session=token), "cancel-positions-json")
+        self.assertFalse((self.data / "positions.json").exists())
+        self.fit.assert_not_called()
+
+    def test_refitting_three_positions_does_not_read_an_old_single_position_recording(self):
+        proposal = self.data / "proposed-profile.json"
+        proposal.write_text(json.dumps({
+            "microphone": dict(USB_MIC, channel=0), "speaker": SINK,
+            "voicing": "neutral", "bass": "normal", "loudness": "protected", "channel_trim": "off",
+            "measurement": {"positions": {"order": ["center", "left", "right"]}},
+        }))
+        with mock.patch.object(speaker_calibrate, "PROPOSAL", proposal):
+            speaker_calibrate.reanalyze_saved_capture("warm")
+        self.assertEqual(self.fit.call_args.args[3], "warm")
+        self.assertTrue(self.fit.call_args.args[4]["positions"])
 
 
 class FallbackTests(unittest.TestCase):

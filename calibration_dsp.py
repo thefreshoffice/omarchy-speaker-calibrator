@@ -315,6 +315,53 @@ def locate_direct_sound(
     return low + int(np.argmax(np.abs(impulse[low:high])))
 
 
+# A reflection off the desk can arrive as strong as the direct sound, a
+# fraction of a millisecond later.  The first arrival at least this strong
+# compared with the largest one is the direct sound.
+DIRECT_SOUND_SHARE = 0.6
+DIRECT_SOUND_LOOKBACK_SECONDS = 0.002
+REPEAT_ALIGNMENT_SECONDS = 0.003
+
+
+def first_strong_arrival(impulse: np.ndarray, rate: int, largest: int) -> int:
+    """The earliest peak close in strength to the ``largest`` one just after it."""
+    low = max(1, largest - int(round(DIRECT_SOUND_LOOKBACK_SECONDS * rate)))
+    level = np.abs(impulse)
+    for index in range(low, largest):
+        if (level[index] >= DIRECT_SOUND_SHARE * level[largest]
+                and level[index] >= level[index - 1] and level[index] > level[index + 1]):
+            return index
+    return int(largest)
+
+
+def locate_repeated_direct_sound(impulses: list[np.ndarray], rate: int, nominal_index: int) -> list[int]:
+    """The direct sound in every repeat of one speaker's sweep, at the same point of each.
+
+    Chosen per repeat, two arrivals of nearly equal strength let noise pick
+    the first in one sweep and the second in the next.  The gate then starts
+    elsewhere, and identical sound reads as several decibels of difference.
+    The repeats are lined up with each other first, and the point is chosen
+    once, on their median.
+    """
+    reach = int(round(REPEAT_ALIGNMENT_SECONDS * rate))
+    low = max(reach, nominal_index - int(round(0.005 * rate)) - reach)
+    high = min(impulses[0].size - reach, nominal_index + int(round(0.03 * rate)) + reach)
+    # Lined up on the arrivals alone, as the cleanest repeat shows them.  The
+    # rest of the window is noise: left in, it lines up with the noise of
+    # the other repeats better than one arrival does, and in hiss the gates
+    # then landed milliseconds off.
+    windows = [np.abs(impulse[low:high]) for impulse in impulses]
+    cleanest = max(range(len(impulses)),
+                   key=lambda index: float(np.max(windows[index])) / (float(np.sqrt(np.mean(windows[index] ** 2))) or 1.0))
+    reference = np.where(windows[cleanest] >= DIRECT_SOUND_SHARE * np.max(windows[cleanest]),
+                         impulses[cleanest][low:high], 0.0)
+    lags = [int(np.argmax(signal.correlate(impulse[low - reach:high + reach], reference, mode="valid"))) - reach
+            for impulse in impulses]
+    common = np.median(np.vstack([np.roll(impulse, -lag) for impulse, lag in zip(impulses, lags)]), axis=0)
+    shared = first_strong_arrival(common, rate, locate_direct_sound(common, rate, nominal_index))
+    return [shared + lag for lag in lags]
+
+
 def gated_magnitude_db(
     impulse: np.ndarray,
     rate: int,
@@ -475,8 +522,24 @@ def snr_uncertainty_db(snr_db: np.ndarray) -> np.ndarray:
     return 20.0 * np.log10(1.0 + 10.0 ** (-np.asarray(snr_db, dtype=float) / 20.0))
 
 
+# Only report bands with several usable frames and repeatable observations.
+HARMONIC_BANDS = {"bass": (120, 250), "low_mid": (250, 500),
+                  "mid": (500, 2000), "upper": (2000, 6000)}
+
+
+def harmonic_bands(items, *, repeats=False):
+    """Median across clean repeats, worst observed band across transducers."""
+    result = {}
+    for band in HARMONIC_BANDS:
+        values = [item["harmonic_bands_db"][band] for item in items
+                  if band in item.get("harmonic_bands_db", {}) and not item.get("clipped_samples")]
+        if len(values) >= (2 if repeats else 1):
+            result[band] = round(float(np.median(values) if repeats else max(values)), 2)
+    return result
+
+
 def estimate_harmonic_residual_db(
-    response: np.ndarray, spec: SweepSpec, noise_rms: float
+    response: np.ndarray, spec: SweepSpec, noise_rms: float, *, bands=None
 ) -> float:
     """Estimate 2nd/3rd-harmonic energy by coherent chirp demodulation."""
     frame = 4096
@@ -486,6 +549,7 @@ def estimate_harmonic_residual_db(
     log_ratio = math.log(spec.end_hz / spec.start_hz)
     window = np.hanning(frame)
     ratios: list[float] = []
+    grouped = {name: [] for name in HARMONIC_BANDS}
     for start in range(0, min(spec.frames, response.size) - frame + 1, hop):
         indices = start + np.arange(frame)
         t = indices / spec.rate
@@ -507,6 +571,16 @@ def estimate_harmonic_residual_db(
         if fundamental <= 8.0 * noise_amplitude:
             continue
         ratios.append(math.hypot(amplitudes[1], amplitudes[2]) / fundamental)
+        # A weak fundamental would make background noise look like distortion.
+        # Require a 40 dB margin over the expected coherent noise amplitude.
+        if bands is not None and fundamental > 100.0 * noise_amplitude:
+            for name, (low, high) in HARMONIC_BANDS.items():
+                if low <= center_frequency < high:
+                    grouped[name].append(ratios[-1])
+    if bands is not None:
+        for name, values in grouped.items():
+            if len(values) >= 2:
+                bands[name] = round(dbfs(float(np.median(values))), 2)
     return dbfs(float(np.median(ratios))) if ratios else -120.0
 
 
@@ -775,21 +849,29 @@ def analyse_capture(
     )
     noise_floor = noise_floor + calibration_curve
 
+    segments = [_drift_corrected_segment(filtered, start - pre_frames, segment_frames, clock_ratio)
+                for start in starts]
+    arrivals: dict[int, int] = {}
+    for output_channel in (0, 1):
+        indices = [index for index, event in enumerate(schedule) if event["output_channel"] == output_channel]
+        found = locate_repeated_direct_sound(
+            [deconvolve(segments[index], sweep, spec)[0] for index in indices], spec.rate, pre_frames)
+        arrivals.update(zip(indices, found))
+
     per_channel: dict[int, list[dict]] = {0: [], 1: []}
-    for event, start, correlation in zip(schedule, starts, correlations):
-        segment = _drift_corrected_segment(
-            filtered, start - pre_frames, segment_frames, clock_ratio
-        )
+    for index, (event, start, correlation) in enumerate(zip(schedule, starts, correlations)):
+        segment = segments[index]
         sweep_part = segment[pre_frames:pre_frames + sweep.size]
         raw_part = _drift_corrected_segment(
             capture, start - pre_frames, segment_frames, clock_ratio
         )[pre_frames:pre_frames + sweep.size]
         impulse, curve, peak_index = regularized_response(
             segment, sweep, spec, frequencies,
-            gate_cycles=gate_cycles, nominal_peak_index=pre_frames,
+            gate_cycles=gate_cycles, nominal_peak_index=arrivals[index], locate_peak=False,
         )
         curve += calibration_curve
         segment_rms = rms(sweep_part)
+        bands = {}
         item = {
             "repeat": event["repeat"],
             "start_frame": start,
@@ -799,8 +881,9 @@ def analyse_capture(
             "clipped_samples": int(np.count_nonzero(np.abs(raw_part) >= 0.999)),
             "broadband_prominence_db": round(dbfs(segment_rms) - noise_dbfs, 3),
             "harmonic_residual_db": round(
-                estimate_harmonic_residual_db(sweep_part, spec, noise_level), 3
+                estimate_harmonic_residual_db(sweep_part, spec, noise_level, bands=bands), 3
             ),
+            "harmonic_bands_db": bands,
             "response_db": curve,
             "snr_db": curve - noise_floor,
             "impulse_peak": round(float(np.max(np.abs(impulse))), 7),
@@ -869,7 +952,7 @@ def analyse_capture(
         for index, item in enumerate(items):
             public = {
                 key: value for key, value in item.items()
-                if key not in ("response_db", "snr_db")
+                if key not in ("response_db", "snr_db", "harmonic_bands_db")
             }
             public["accepted"] = index in accepted_indices
             public_sweeps.append(public)
@@ -888,6 +971,7 @@ def analyse_capture(
                                   for index in excluded_indices],
             "gain_stability_db": round(gain_stability, 3),
             "harmonic_residual_db": round(worst_harmonic, 3),
+            "harmonic_bands_db": harmonic_bands(accepted_items, repeats=True),
             "response_db": np.round(aggregate, 3).tolist(),
             "uncertainty_db": np.round(uncertainty, 3).tolist(),
             "snr_db": np.round(snr, 3).tolist(),
@@ -938,6 +1022,91 @@ def analyse_capture(
         # are frequency responses, not raw microphone audio.
         "validation_curves": validation_curves,
         "quality": quality,
+    }
+
+
+def combine_position_measurements(measurements: list[dict]) -> dict:
+    """Combine center, left and right magnitudes without averaging audio phases."""
+    if len(measurements) != 3 or not all(m["quality"]["accepted"] for m in measurements):
+        raise ValueError("All three positions must pass their quality checks.")
+    center = measurements[0]
+    frequencies = np.asarray(center["frequency_hz"])
+    for item in measurements:
+        if (not np.array_equal(item["frequency_hz"], frequencies)
+                or item["rate_hz"] != center["rate_hz"]
+                or item["microphone_calibration"] != center["microphone_calibration"]
+                or [c["output_channel"] for c in item["channels"]] != ["left", "right"]):
+            raise ValueError("The three positions need the same microphone calibration and sweep grid.")
+    # One offset per position preserves the measured stereo level difference.
+    mid = (frequencies >= 250) & (frequencies <= 2000)
+    levels = np.asarray([m["level_dbfs"] for m in measurements])
+    offsets = np.median(levels[0, mid] - levels[:, mid], axis=1)
+    channels, validation = [], []
+    # Keep both speakers in every fold, including the final holdout.
+    count = min(sum(c["output_channel"] == side for c in m["validation_curves"])
+                for m in measurements for side in ("left", "right"))
+    if count < 2:
+        raise ValueError("Each position needs two clean repeats per speaker.")
+    for index, side in enumerate(("left", "right")):
+        sources = [m["channels"][index] for m in measurements]
+        aligned = np.asarray([c["response_db"] for c in sources]) + offsets[:, None]
+        spread = np.std(aligned, axis=0)
+        uncertainty = np.max([c["uncertainty_db"] for c in sources], axis=0)
+        # Match accepted repeats by rank. Reserve the last clean sweep from
+        # each position for validation even if a different repeat was rejected.
+        repeats = [sorted((c for c in m["validation_curves"] if c["output_channel"] == side),
+                          key=lambda c: c["repeat"]) for m in measurements]
+        for rank in range(count):
+            curves = [group[rank - count]["response_db"] for group in repeats]
+            validation.append({
+                "output_channel": side, "repeat": rank,
+                "response_db": np.round(np.median(np.asarray(curves) + offsets[:, None], axis=0), 3).tolist(),
+            })
+        channels.append({
+            "output_channel": side,
+            "response_db": np.round(np.median(aligned, axis=0), 3).tolist(),
+            "uncertainty_db": np.round(np.hypot(uncertainty, spread), 3).tolist(),
+            "snr_db": np.min([c["snr_db"] for c in sources], axis=0).tolist(),
+            "harmonic_bands_db": harmonic_bands(sources),
+            "accepted_repeats": list(range(count)), "excluded_repeats": [], "sweeps": [],
+            "stable_band_percent": min(c["stable_band_percent"] for c in sources),
+            **{key: max(c[key] for c in sources) for key in
+               ("repeatability_db", "gain_stability_db", "harmonic_residual_db")},
+        })
+
+    qualities = [m["quality"] for m in measurements]
+    metrics = dict(qualities[0]["metrics"])
+    for key in metrics:
+        values = [q["metrics"][key] for q in qualities]
+        if key.startswith(("minimum_", "snr_")):
+            metrics[key] = min(values)
+        elif key == "clock_drift_ppm":
+            metrics[key] = max(values, key=abs)
+        elif key in ("excluded_sweeps", "clipped_samples"):
+            metrics[key] = sum(values)
+        elif key == "measurement_level":
+            metrics[key] = next((v for v in values if v != "good"), "good")
+        else:
+            metrics[key] = max(values)
+    quality = dict(qualities[0], metrics=metrics)
+    for key in ("warnings", "guidance"):
+        quality[key] = list(dict.fromkeys(note for q in qualities for note in q[key]))
+    quality["verdict"] = "warning" if quality["warnings"] else "pass"
+    linearities = [((m.get("level_search") or {}).get("linearity") or {}).get("verdict")
+                   for m in measurements]
+    return {
+        **center, "channels": channels, "quality": quality, "validation_curves": validation,
+        "level_dbfs": np.round(np.mean([c["response_db"] for c in channels], axis=0), 3).tolist(),
+        "positions": {
+            "order": ["center", "left", "right"],
+            "bass_complete": all("bass" in c.get("harmonic_bands_db", {})
+                                 for m in measurements for c in m["channels"]),
+            "linearity": next((v for v in linearities if v in ("compressed", "expanded")),
+                              "linear" if all(v == "linear" for v in linearities) else "unknown"),
+            "alignment_db": np.round(offsets, 2).tolist(),
+            "sweep_levels_dbfs": [m["sweep"]["level_dbfs"] for m in measurements],
+            "center_level_dbfs": center["level_dbfs"],
+        },
     }
 
 
@@ -1080,6 +1249,7 @@ def combine_microphone_measurements(
             "accepted_repeats": accepted_repeats,
             "excluded_repeats": excluded_repeats,
             "gain_stability_db": round(max(source["gain_stability_db"] for source in sources), 3),
+            "harmonic_bands_db": harmonic_bands(sources),
             "harmonic_residual_db": round(max(source["harmonic_residual_db"] for source in sources), 3),
             "response_db": np.round(aggregate, 3).tolist(),
             "uncertainty_db": np.round(uncertainty, 3).tolist(),
@@ -1245,6 +1415,13 @@ class LevelSearchPolicy:
     minimum_prominence_db: float = 6.0
     # Within this distance of the target the level is accepted as final.
     convergence_db: float = 1.5
+    # A level the search would choose this close to the usual one becomes the
+    # usual one: this far under it, this far over it.  Every measurement of a
+    # machine then plays the same sweep, and what a decibel or two of level
+    # does to its distortion does not differ from one run to the next.  Less
+    # room under than over, because playing louder than proposed is the side
+    # that can clip.
+    usual_level_window_db: tuple = (0.5, 2.5)
     # Backing off after clipping is deliberately coarse: once samples have
     # been flattened the true peak is unknown.
     clip_step_db: float = 12.0
@@ -1383,6 +1560,7 @@ def plan_probe_level(
     probe: dict,
     bounds: tuple[float, float],
     policy: LevelSearchPolicy = LevelSearchPolicy(),
+    usual_level_dbfs: float | None = None,
 ) -> dict:
     """Decide the next sweep level from one probe result."""
     low, high = float(bounds[0]), float(bounds[1])
@@ -1410,6 +1588,10 @@ def plan_probe_level(
     # single proportional step lands near the target; the next probe confirms.
     error = policy.target_peak_dbfs - float(probe["peak_dbfs"])
     proposed = float(np.clip(level_dbfs + error, low, high))
+    if usual_level_dbfs is not None and low <= usual_level_dbfs <= high:
+        under, over = policy.usual_level_window_db
+        if -under <= proposed - usual_level_dbfs <= over:
+            proposed = float(usual_level_dbfs)
     if abs(proposed - level_dbfs) <= policy.convergence_db:
         if error > policy.convergence_db and proposed >= high - 1e-9:
             status = "limited-by-maximum-level"
@@ -1440,6 +1622,7 @@ def search_measurement_level(
     bounds: tuple[float, float],
     policy: LevelSearchPolicy = LevelSearchPolicy(),
     attempts: int = 3,
+    usual_level_dbfs: float | None = None,
 ) -> dict:
     """Find a sweep level that lands the microphone peak near the target.
 
@@ -1457,7 +1640,7 @@ def search_measurement_level(
     plan = {"level_dbfs": level, "done": False, "status": "not-run"}
     for _ in range(max(1, int(attempts))):
         probe = run_probe(level)
-        plan = plan_probe_level(level, probe, (low, ceiling), policy)
+        plan = plan_probe_level(level, probe, (low, ceiling), policy, usual_level_dbfs)
         entry = {"level_dbfs": round(level, 2), **probe, "status": plan["status"]}
         if trace and not plan["done"] and not _peak_follows_level(trace[-1], entry, policy):
             plan = {

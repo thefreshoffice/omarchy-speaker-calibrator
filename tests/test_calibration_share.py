@@ -86,6 +86,31 @@ def strings_in(value, found=None):
     return found
 
 
+class MeasuredThroughTests(unittest.TestCase):
+    """The output a measurement was played through is named a second time, under another key."""
+
+    def through(self, sink):
+        document = shared()
+        document["profile"]["measurement"]["measured_through"] = {
+            "sink": sink, "corrected": False, "bass_enhancer_muted": True}
+        payload = share.public_payload(document)
+        again = share.decode_submission(share.encode_submission(payload))
+        return payload["profile"]["measurement"]["measured_through"], json.dumps(again)
+
+    def test_a_laptop_s_own_speakers_keep_their_name(self):
+        for kept in ("alsa_output.pci-0000_00_1f.3.analog-stereo", "audio_effect.j413-convolver"):
+            self.assertEqual(self.through(kept)[0], {"sink": kept, "corrected": False, "bass_enhancer_muted": True})
+
+    def test_an_output_named_after_its_device_does_not_travel(self):
+        for private in ("alsa_output.usb-Michaels_Speaker_SN0123456789-00.analog-stereo",
+                        "bluez_output.AA_BB_CC_DD_EE_FF.1", "omarchy_speaker_tuning", 7, None):
+            through, text = self.through(private)
+            self.assertIsNone(through["sink"], private)
+            self.assertEqual(through["corrected"], False)
+            for word in ("Michaels", "SN0123456789", "AA_BB_CC"):
+                self.assertNotIn(word, text)
+
+
 class PublicPayloadTests(unittest.TestCase):
     def test_nothing_that_names_a_person_a_path_or_a_device_serial_travels(self):
         text = json.dumps(share.public_payload(shared(), VERIFIED))
@@ -219,6 +244,13 @@ class FindingTests(unittest.TestCase):
                         "bluez_output.AA_BB_CC_DD_EE_FF.1", "alsa_output.platform-sound.RawSpeakers",
                         "omarchy_speaker_tuning", "audio_effect.j413-convolver.monitor", "x" * 300, 7, None):
             self.assertIsNone(speaker_of(dropped), dropped)
+
+    def test_local_score_matches_public_score_without_needing_hardware_or_network(self):
+        example = shared()
+        for verdict in ("pass", "warning", "fail"):
+            check = dict(VERIFIED, verdict=verdict)
+            expected = share.objective_score(share.public_payload(example, check))
+            self.assertEqual(share.local_score(example["profile"], check), expected)
 
     def test_a_clean_unchecked_measurement_scores_decently_and_a_check_adds_proof(self):
         def scored(internal, calibrated, verification, votes=0):

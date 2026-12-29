@@ -19,6 +19,7 @@ except ImportError as error:  # pragma: no cover
 # given signal-to-noise ratio can move a magnitude reading.  Shared rather
 # than restated so the two cannot drift apart.
 from calibration_dsp import (  # noqa: E402
+    HARMONIC_BANDS, harmonic_bands,
     PEAK_WEIGHT_EXPONENT,
     erb_octaves,
     perceptual_smooth,
@@ -299,6 +300,26 @@ def _band_rms(frequencies: np.ndarray, error: np.ndarray, usable: np.ndarray) ->
     return bands
 
 
+def heard_response_db(frequencies, level_db, correction_db) -> np.ndarray:
+    """What a check reads from a speaker that does exactly what the filters ask.
+
+    A check smooths what it records, and smoothing a corrected speaker is not
+    the same as correcting a smoothed one.  The smoothing favours peaks, so in
+    the raw measurement a hump spills over its neighbours and they read higher
+    than they are; once the filters have cut the hump, the neighbours read as
+    they are.  The fit adds its correction to the smoothed measurement, which
+    promises a few dB more beside a deep cut than any speaker can deliver, and
+    a check judged against that blames the speakers for the difference.  On the
+    laptop this was found on, four checks read 1.1 to 2.0 dB away from the
+    fit's own prediction and 0.15 to 0.3 dB away from this one, and one of
+    them had been given a warning for it.
+    """
+    return perceptual_smooth(
+        np.asarray(frequencies, dtype=float),
+        np.asarray(level_db, dtype=float) + np.asarray(correction_db, dtype=float),
+    )
+
+
 def verification_report(
     frequencies: np.ndarray,
     verified_db: np.ndarray,
@@ -335,7 +356,11 @@ def verification_report(
     usable = (frequencies >= floor_hz) & (frequencies <= 10_000.0)
     if snr_db is not None:
         usable = usable & (np.asarray(snr_db, dtype=float) >= VERIFICATION_MIN_SNR_DB)
-    if np.count_nonzero(usable) < 8:
+    # Keep diagnostic curves available for a failed measurement, but never
+    # reinstate noise-dominated points as evidence for another EQ change.
+    trusted = usable
+    insufficient = np.count_nonzero(trusted) < 8
+    if insufficient:
         usable = (frequencies >= floor_hz) & (frequencies <= 10_000.0)
 
     verified_aligned = _aligned(verified, frequencies, usable)
@@ -385,6 +410,9 @@ def verification_report(
             f"The correction improved less than expected ({expected:.1f} dB planned, "
             f"{after:.1f} dB measured)."
         )
+    if insufficient:
+        verdict = "inconclusive"
+        notes = ["Too few usable frequencies rose above the noise. Check the microphone and retry."]
     # What the check itself could not resolve, used to decide how much of the
     # difference is worth believing when it is fed back in.
     uncertainty = np.hypot(
@@ -396,9 +424,9 @@ def verification_report(
         "verdict": verdict,
         "notes": notes,
         "analysis_band_hz": [round(floor_hz, 1), 10_000.0],
-        "usable": usable.tolist(),
+        "usable": trusted.tolist(),
         "uncertainty_db": np.round(uncertainty, 3).tolist(),
-        "analysed_points": int(np.count_nonzero(usable)),
+        "analysed_points": int(np.count_nonzero(trusted)),
         "model_error_db": {
             "rms": round(model_rms, 2),
             "worst": round(float(model_error[worst_index]), 2),
@@ -412,6 +440,86 @@ def verification_report(
         "target_db": np.round(target_aligned, 3).tolist(),
         "original_db": np.round(original_aligned, 3).tolist(),
     }
+
+
+# Require a margin over tiny changes in the aligned RMS. This is a selection
+# threshold, not a claim about the audibility of a given change.
+REFINEMENT_MIN_IMPROVEMENT_DB = 0.15
+# Two checks whose sweeps played further apart than this are not the same test:
+# the quieter one has that much less of the room's noise under it, and the
+# limiter and the speakers themselves answer differently.
+CHECK_LEVEL_MATCH_DB = 6.0
+
+
+def compare_checks(previous, trial):
+    """Compare two acoustic checks against the same target on shared, trusted bins."""
+    for check in (previous, trial):
+        if (check.get("stale") or check.get("verdict") == "inconclusive"
+                or not (check.get("measurement_quality") or {}).get("accepted")
+                or ((check.get("level_search") or {}).get("linearity") or {}).get("verdict")
+                in ("compressed", "expanded")):
+            return None
+    if previous.get("speaker_volume_db") is not None and trial.get("speaker_volume_db") is not None:
+        if abs(previous["speaker_volume_db"] - trial["speaker_volume_db"]) > 0.5:
+            return None
+    played = [(check.get("level_search") or {}).get("selected_level_dbfs") for check in (previous, trial)]
+    if all(isinstance(level, (int, float)) and not isinstance(level, bool) for level in played):
+        if not abs(played[0] - played[1]) <= CHECK_LEVEL_MATCH_DB:
+            return None
+    grid = np.asarray(previous.get("frequency_hz", []), dtype=float)
+    if grid.ndim != 1 or grid.size < 8 or not np.array_equal(grid, trial.get("frequency_hz")):
+        return None
+    masks = [np.asarray(c.get("usable", []), dtype=bool) for c in (previous, trial)]
+    curves = [np.asarray(c.get("verified_db", []), dtype=float) for c in (previous, trial)]
+    target = np.asarray(previous.get("target_db", []), dtype=float)
+    if any(v.shape != grid.shape or not np.isfinite(v).all() for v in [*masks, *curves, target, grid]):
+        return None
+    usable = masks[0] & masks[1]
+    if np.count_nonzero(usable) < max(8, 0.8 * max(map(np.count_nonzero, masks))):
+        return None
+    errors = [_aligned(v, grid, usable) - _aligned(target, grid, usable) for v in curves]
+    before, after = [float(np.sqrt(np.mean(err[usable] ** 2))) for err in errors]
+    old, new = [_band_rms(grid, err, usable) for err in errors]
+    regression = any(new[k] > old[k] + VERIFICATION_REGRESSION_DB for k in old)
+    return {
+        "before_db": round(before, 3), "measured_db": round(after, 3),
+        "points": int(np.count_nonzero(usable)), "band_regression": regression,
+        "improved": (trial.get("verdict") == "pass" and not regression
+                     and before - after >= REFINEMENT_MIN_IMPROVEMENT_DB),
+        "worse": (after - before >= REFINEMENT_MIN_IMPROVEMENT_DB or regression
+                  or trial.get("verdict") == "fail"),
+    }
+
+
+def forecast_refinement(check, frequencies, current, candidate):
+    """Project the EQ change onto the actual check, keeping its target fixed.
+
+    Each new fit estimates a different raw response. Comparing their own fit
+    errors would let a different model or a different bass knee move the goal.
+    """
+    grid = np.asarray(check["frequency_hz"], dtype=float)
+    frequencies = np.asarray(frequencies, dtype=float)
+    usable = np.array(check["usable"], dtype=bool, copy=True)
+    usable &= (grid >= frequencies[0]) & (grid <= frequencies[-1])
+    if np.count_nonzero(usable) < 8:
+        return None
+    measured = np.asarray(check["verified_db"], dtype=float)
+    target = np.asarray(check["target_db"], dtype=float)
+    delta = (np.asarray(candidate["correction_response_db"], dtype=float)
+             - np.asarray(current["correction_response_db"], dtype=float))
+    change = np.interp(np.log(grid), np.log(frequencies), delta)
+    before = _aligned(measured, grid, usable) - target
+    after = _aligned(measured + change, grid, usable) - target
+    old_rms = float(np.sqrt(np.mean(before[usable] ** 2)))
+    new_rms = float(np.sqrt(np.mean(after[usable] ** 2)))
+    if not math.isfinite(old_rms + new_rms) or old_rms - new_rms < REFINEMENT_MIN_IMPROVEMENT_DB:
+        return None
+    # A large improvement elsewhere must not hide a new broad-band problem.
+    old_bands = _band_rms(grid, before, usable)
+    new_bands = _band_rms(grid, after, usable)
+    if any(new_bands[key] - value > VERIFICATION_REGRESSION_DB for key, value in old_bands.items()):
+        return None
+    return {"before_db": round(old_rms, 3), "projected_db": round(new_rms, 3)}
 
 
 def refinement_residual(verification: dict, frequencies: np.ndarray) -> np.ndarray:
@@ -442,14 +550,10 @@ def refinement_residual(verification: dict, frequencies: np.ndarray) -> np.ndarr
     applied = np.where(usable, applied, 0.0)
     # A difference, not a response: a plain mean is the honest one here.
     applied = perceptual_smooth(check_grid, applied, peak_weighted=False)
-    # Outside the band the check could judge, the earlier measurement stands.
-    edges = np.flatnonzero(usable)
-    if edges.size:
-        applied[check_grid < check_grid[edges[0]]] = 0.0
-        applied[check_grid > check_grid[edges[-1]]] = 0.0
-    else:
-        applied[:] = 0.0
-    return np.interp(np.log(frequencies), np.log(check_grid), applied)
+    # Smoothing can leak back across an unmeasurable gap. Do not extend
+    # a boundary value into frequencies outside the check on a wider fit grid.
+    applied[~usable] = 0.0
+    return np.interp(np.log(frequencies), np.log(check_grid), applied, left=0.0, right=0.0)
 
 
 def apply_refinement(measurement: dict, residual: np.ndarray) -> dict:
@@ -782,12 +886,74 @@ def _window_cut_limit(low_hz: float, high_hz: float, internal_mic: bool) -> floa
     return max(_filter_cut_limit_at(float(value), internal_mic) for value in samples)
 
 
+def harmonic_allowance(bands, low_hz, high_hz):
+    """Fraction of the usual boost allowed in a filter's tuning window.
+
+    The sweep includes the mic and room. Use high residuals only to reduce
+    boost, never to infer a speaker's maximum level or to increase a limit.
+    """
+    worst = max((value for name, value in bands.items()
+                 if HARMONIC_BANDS[name][0] <= high_hz and HARMONIC_BANDS[name][1] > low_hz),
+                default=-120.0)
+    return min(1.0, max(0.0, (-20.0 - worst) / 15.0))
+
+
+# The optional shelf is the listener's own choice, made to help small speakers,
+# so at ordinary volumes it always gives its whole lift.  A measurement plays
+# at the speakers' own 0 dB: the distortion it reads is their distortion at
+# full volume, and says nothing of the volumes below it.  So it decides only
+# what stays of the shelf at full volume, and it takes clearly audible
+# distortion to reduce that: 10 percent starts, about 30 percent leaves none.
+# An unreadable band is not evidence of distortion.
+SHELF_HARMONICS_FULL_DB = -20.0
+SHELF_HARMONICS_NONE_DB = -10.0
+# Near full volume the shelf eases back, but keeps part of its lift: laptop
+# speakers are often played there, and that is where they sound thin.  At the
+# start of the taper the whole 3 dB shelf drives the speakers as hard as full
+# volume does without it.
+SHELF_TAPER_START_DB = -3.0
+SHELF_TAPER_FLOOR = 0.5
+
+
+def shelf_allowance(bands, corner_hz):
+    """Fraction of the bass shelf's full-volume lift that the measured harmonics allow."""
+    worst = max((value for name, value in bands.items()
+                 if HARMONIC_BANDS[name][0] <= corner_hz), default=-120.0)
+    span = SHELF_HARMONICS_NONE_DB - SHELF_HARMONICS_FULL_DB
+    return min(1.0, max(0.0, (SHELF_HARMONICS_NONE_DB - worst) / span))
+
+
+def measurement_evidence(measurement, frequencies, confidence, valid, internal_mic):
+    """Report observable support for this fit, independent of the registry score."""
+    channels = measurement.get("channels", [])
+    bass_known = (len(channels) == 2 and all(
+        "bass" in c.get("harmonic_bands_db", {}) for c in channels
+    ) and measurement.get("positions", {}).get("bass_complete", True))
+    linearity = ((measurement.get("level_search") or {}).get("linearity") or {}).get("verdict")
+    if measurement.get("positions"):
+        linearity = measurement["positions"].get("linearity", linearity)
+    # The same 0.72 confidence required by a boost. The percentage is
+    # frequency coverage, not a probability that the profile is correct.
+    trusted = (confidence >= 0.72) & valid
+    if not bass_known:
+        trusted &= frequencies >= 250
+    if linearity in ("compressed", "expanded"):
+        trusted[:] = False
+    return {
+        "trusted_percent": round(100.0 * np.count_nonzero(trusted) / max(1, np.count_nonzero(valid))),
+        "bass_complete": bool(bass_known),
+        "linearity": linearity or "unknown",
+        "internal": internal_mic,
+    }
+
+
 def _boost_decision(
     center: float,
     frequencies: np.ndarray,
     desired: np.ndarray,
     confidence: np.ndarray,
     safe_boost_floor: float,
+    bands=None, evidence=None,
 ) -> dict:
     local = np.abs(np.log2(frequencies / center)) <= 0.42
     if not np.any(local):
@@ -798,14 +964,19 @@ def _boost_decision(
         local_confidence = float(np.average(confidence[local]))
         broad_deficit = float(np.average(desired[local], weights=confidence[local]))
         deficit_fraction = float(np.mean(desired[local] >= 1.0))
+    allowance = round(harmonic_allowance(bands or {}, center / 2**0.48, center * 2**0.48), 3)
+    if evidence and (evidence["linearity"] in ("compressed", "expanded")
+                     or (not evidence["bass_complete"] and center / 2**0.48 < 250)):
+        allowance = 0.0
     permitted = (
-        center >= safe_boost_floor and center <= 8000.0
+        allowance > 0.0 and center >= safe_boost_floor and center <= 8000.0
         and local_confidence >= 0.72 and broad_deficit >= 1.50
         and deficit_fraction >= 0.60
     )
     return {
         "center_hz": round(float(center), 1),
         "permitted": bool(permitted),
+        "harmonic_allowance": allowance,
         "broad_deficit_db": round(broad_deficit, 3),
         "confidence": round(local_confidence, 3),
         "deficit_fraction": round(deficit_fraction, 3),
@@ -1117,7 +1288,7 @@ LOUDNESS_OPTIONS = ("protected", "balanced", "matched")
 
 def level_variant(
     frequencies, measured_smooth, base_correction, *, safe_boost_floor, highpass_hz,
-    rate_hz, bass, loudness, target=None, weights=None, valid=None, holdout=None,
+    rate_hz, bass, loudness, bass_cap_db=BASS_SHELF_DB, target=None, weights=None, valid=None, holdout=None,
 ):
     """What the bass and loudness switches decide, from a fitted correction.
 
@@ -1136,6 +1307,7 @@ def level_variant(
     correction = np.asarray(base_correction, dtype=float)
     shelf = bass_shelf(safe_boost_floor, bass, highpass_hz)
     if shelf is not None:
+        shelf["gain_db"] = min(shelf["gain_db"], bass_cap_db)
         correction = correction + _lowshelf_response_db(
             frequencies, shelf["frequency_hz"], shelf["q"], shelf["gain_db"], rate_hz,
         )
@@ -1259,9 +1431,16 @@ def optimize_peq(
     weights = confidence.copy()
     weights[~valid] *= 0.1
     weights /= max(float(np.mean(weights[valid])), 1e-9)
+    evidence = measurement_evidence(measurement, frequencies, confidence, valid, internal_mic)
+    bands = harmonic_bands(measurement.get("channels", []))
+    shelf_corner = bass_shelf(safe_boost_floor, "full", highpass["frequency_hz"])["frequency_hz"]
+    bass_cap = BASS_SHELF_DB
+    taper_floor = round(SHELF_TAPER_FLOOR * shelf_allowance(bands, shelf_corner), 3)
+    if evidence["linearity"] in ("compressed", "expanded"):
+        bass_cap = 0.0
     boost_decisions = [
         _boost_decision(
-            float(center), frequencies, desired, confidence, safe_boost_floor
+            float(center), frequencies, desired, confidence, safe_boost_floor, bands, evidence
         )
         for center in DIAGNOSTIC_CENTERS
     ]
@@ -1321,7 +1500,7 @@ def optimize_peq(
         for index in _candidate_indices(boost_score, valid, 4):
             center = float(frequencies[index])
             decision = _boost_decision(
-                center, frequencies, desired, confidence, safe_boost_floor
+                center, frequencies, desired, confidence, safe_boost_floor, bands, evidence
             )
             if not decision["permitted"]:
                 continue
@@ -1329,7 +1508,7 @@ def optimize_peq(
                 continue
             candidate_specs.append(_new_filter(
                 "boost", index, residual, frequencies, q_bounds,
-                frequency_range, internal_mic, maximum_boost,
+                frequency_range, internal_mic, maximum_boost * decision["harmonic_allowance"],
                 highpass["frequency_hz"],
             ))
         candidate_specs.extend(_shelf_candidates(
@@ -1470,7 +1649,7 @@ def optimize_peq(
             frequencies, measured_smooth, base_correction,
             safe_boost_floor=safe_boost_floor, highpass_hz=highpass["frequency_hz"],
             rate_hz=measurement["rate_hz"], bass=bass_option, loudness=loudness_option,
-            target=aligned_target, weights=weights, valid=valid, holdout=holdout,
+            bass_cap_db=bass_cap, target=aligned_target, weights=weights, valid=valid, holdout=holdout,
         )
         for bass_option in BASS_OPTIONS for loudness_option in LOUDNESS_OPTIONS
     }
@@ -1527,6 +1706,10 @@ def optimize_peq(
         ),
         "safe_boost_floor_hz": round(safe_boost_floor, 1),
         "boost_decisions": boost_decisions,
+        "measurement_evidence": evidence,
+        "bass_protection": {"harmonic_bands_db": bands, "shelf_cap_db": bass_cap,
+                            "taper_start_db": SHELF_TAPER_START_DB,
+                            "taper_floor": taper_floor},
         "headroom_db": headroom_db,
         "boost_budget": boost_budget,
         "highpass": highpass,
