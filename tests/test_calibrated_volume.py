@@ -433,6 +433,8 @@ class SpeakersComeBackTests(FollowerTestCase):
         sound = self.sound(filter=10, speaker=100)
         loudness = sound.loudness()
         self.assertTrue(self.tracker.follow_volume())
+        self.later(tracker_module.STEADY_SECONDS)
+        self.assertTrue(self.tracker.follow_volume())
         self.assert_recovered(sound, loudness)
 
     def test_it_is_put_right_while_the_calibration_is_switched_off(self):
@@ -440,6 +442,8 @@ class SpeakersComeBackTests(FollowerTestCase):
         self.patch("compare_state", lambda: {"bypass": True})
         sound = self.sound(filter=10, speaker=100)
         loudness = sound.loudness()
+        self.assertTrue(self.tracker.follow_volume())
+        self.later(tracker_module.STEADY_SECONDS)
         self.assertTrue(self.tracker.follow_volume())
         self.assert_recovered(sound, loudness)
         self.assertEqual(self.written, [], "the plain sound's controls are not the follower's to write")
@@ -451,9 +455,12 @@ class SpeakersComeBackTests(FollowerTestCase):
         watched = []
 
         def watch():
+            # What the real one does once the wait it was left with is over.
             watched.append(True)
+            self.assertIsNotNone(self.tracker.look_again, "nothing would wake the follower to put it right")
+            self.later(tracker_module.STEADY_SECONDS)
             self.tracker.stop()
-            return True
+            return self.tracker.follow_volume()
 
         self.tracker.watch = watch
         self.tracker.run()
@@ -464,6 +471,7 @@ class SpeakersComeBackTests(FollowerTestCase):
     def test_speakers_back_before_the_subscription_is_up_are_noticed(self):
         sound = self.sound(filter=10)
         self.assertTrue(self.tracker.follow_volume())
+        self.later()
         read_end, write_end = os.pipe()
         # Something else happens, but nothing is ever said about the speakers.
         os.write(write_end, b"Event 'new' on client #9\n")
@@ -529,6 +537,21 @@ class FollowerStartTests(FollowerTestCase):
         self.patch("state_lock", busy)
         self.start_and_stop()
         self.assertNotEqual(helper.FRAGMENT.read_text(), graph)
+
+    def test_speakers_given_their_volume_a_moment_after_they_appear_are_read_then(self):
+        # The sound server creates an output first and gives it its volume after.
+        sound = self.sound(filter=20, speaker=100)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assert_volume(sound, FILTER, 20, 20)
+        self.assert_volume(sound, SPEAKER, 100, 100)
+        self.assertIsNotNone(self.tracker.look_again, "nothing would wake the follower to hand it on")
+        sound.volumes[SPEAKER] = [percent(60)] * 2
+        loudness = sound.loudness()
+        self.later(tracker_module.STEADY_SECONDS)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assert_volume(sound, FILTER, 100, 100)
+        self.assert_volume(sound, SPEAKER, 12, 12)
+        self.assert_never_louder_than(sound, loudness)
 
     def test_without_a_calibration_nothing_is_written(self):
         self.older_filter_file()
@@ -758,6 +781,8 @@ class LeftAloneTests(FollowerTestCase):
     def test_nothing_is_unmuted_that_can_be_heard(self):
         sound = self.sound(filter=100, speaker=100)
         sound.muted.add(FILTER)
+        self.tracker.follow_volume()
+        self.later(tracker_module.STEADY_SECONDS)
         self.tracker.follow_volume()
         self.assertEqual(sound.muted, {SPEAKER})
         self.assertEqual(max(sound.heard), 0)

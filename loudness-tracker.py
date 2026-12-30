@@ -67,7 +67,10 @@ SUBSCRIBE_SECONDS = 1.0
 # How long the filter's own volume has to stand still before it is handed to
 # the speakers.  Handing it on puts a slider back at 100%, and one that is
 # still being dragged would be handed on again with every step, each on top
-# of the last.
+# of the last.  A follower that has only just started waits as long: the
+# outputs it finds may still be arriving, and speakers read a moment before
+# the sound server gave them their volume back would get the filter's share
+# of the wrong volume.
 STEADY_SECONDS = 1.0
 # The filter's own volume before the first look at it.
 UNSEEN = object()
@@ -91,12 +94,10 @@ class Steady:
     def wait(self, value, now):
         """How much longer this value has to stand still; 0 when it has.
 
-        The first value counts as having stood: what the filter was left at
-        before anybody looked is handed on at once.
+        The first value has to stand as long as any other.
         """
         if value != self.value:
-            self.since = now - STEADY_SECONDS if self.value is UNSEEN else now
-            self.value = value
+            self.value, self.since = value, now
         return max(0.0, self.since + STEADY_SECONDS - now)
 
 
@@ -294,8 +295,8 @@ class Tracker:
 
         While headphones play in the speakers' place the default output is
         handed to them at once.  A volume or mute left on the filter goes to
-        the speakers once it has stood still for a moment, and at the first
-        look whatever it was left at goes at once.
+        the speakers once it has stood still for a moment, also when the
+        follower has only just started.
         """
         helper = self.helper
         try:
