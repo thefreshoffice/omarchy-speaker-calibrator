@@ -81,6 +81,25 @@ def load_helper():
     return module
 
 
+class Steady:
+    """Tells when a value has stood still for STEADY_SECONDS."""
+
+    def __init__(self):
+        self.value = UNSEEN
+        self.since = 0.0
+
+    def wait(self, value, now):
+        """How much longer this value has to stand still; 0 when it has.
+
+        The first value counts as having stood: what the filter was left at
+        before anybody looked is handed on at once.
+        """
+        if value != self.value:
+            self.since = now - STEADY_SECONDS if self.value is UNSEEN else now
+            self.value = value
+        return max(0.0, self.since + STEADY_SECONDS - now)
+
+
 class Tracker:
     def __init__(self, helper):
         self.helper = helper
@@ -98,9 +117,8 @@ class Tracker:
         # Missing from an older helper and from the tests' stand-ins.
         self.settle = getattr(helper, "settle_filter_volume", None)
         self.step_aside = getattr(helper, "step_aside", None)
-        # The filter's own volume and mute at the last look, and since when.
-        self.filter_seen = UNSEEN
-        self.filter_since = 0.0
+        # Whether the filter's own volume and mute have stood still.
+        self.filter_rest = Steady()
         # When to look again without a change of any sink to prompt it.
         self.look_again = None
         # Whether the speakers cannot be heard now: gone, or on headphones.
@@ -291,10 +309,7 @@ class Tracker:
         seen = None if ours is None else (
             tuple(helper.sink_volume_values(sinks, helper.VIRTUAL_SINK) or ()), ours.get("mute") is True)
         now = self.clock()
-        if seen != self.filter_seen:
-            self.filter_since = now - STEADY_SECONDS if self.filter_seen is UNSEEN else now
-            self.filter_seen = seen
-        wait = self.filter_since + STEADY_SECONDS - now
+        wait = self.filter_rest.wait(seen, now)
         if wait > 0:
             self.look_again = now + wait
             return True
@@ -325,6 +340,22 @@ class Tracker:
                 continue
             if not self.watch():
                 self.pause()
+
+    def wait_out_burst(self, out):
+        """Let a burst of changes end before acting on it; False when the subscription ended."""
+        deadline = time.monotonic() + SETTLE_LIMIT_SECONDS
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([out], [], [], SETTLE_SECONDS)
+            if not ready:
+                break
+            line = out.readline()
+            if not line:
+                return False
+            if b"'new' on sink" in line:
+                # A headphone output that replaces the speakers' own arrives
+                # after theirs has gone.
+                self.give_way()
+        return True
 
     def watch(self):
         """Follow every sink change for as long as the subscription lives."""
@@ -361,24 +392,8 @@ class Tracker:
                     continue
                 self.look_again = None
                 self.give_way()
-                # Let a burst of changes end before acting on it.
-                ended = False
-                deadline = time.monotonic() + SETTLE_LIMIT_SECONDS
-                while time.monotonic() < deadline:
-                    ready, _, _ = select.select([out], [], [], SETTLE_SECONDS)
-                    if not ready:
-                        break
-                    line = out.readline()
-                    if not line:
-                        ended = True
-                        break
-                    if b"'new' on sink" in line:
-                        # A headphone output that replaces the speakers' own
-                        # arrives after theirs has gone.
-                        self.give_way()
-                if not self.follow_volume():
-                    return False
-                if ended:
+                alive = self.wait_out_burst(out)
+                if not self.follow_volume() or not alive:
                     return False
             return True
         finally:
