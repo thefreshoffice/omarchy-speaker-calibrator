@@ -74,7 +74,7 @@ class LibraryTestCase(unittest.TestCase):
         if self.fake_activate:
             self.patch("activate_profile", lambda item: self.activated.append(item["created_at"]) or "live")
         self.patch("status_payload", lambda: {"library": helper.library_status(helper.load_profile(helper.PROFILE))})
-        for name in ("start_loudness_tracker", "stop_loudness_tracker", "archive_measurement"):
+        for name in ("start_loudness_tracker", "idle_loudness_tracker", "archive_measurement"):
             self.patch(name, lambda *args, **options: None)
 
     def patch(self, name, value):

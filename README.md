@@ -369,6 +369,14 @@ is the reference: it does nothing there and more the further down you play.
 It shares the background volume tracker with **Fuller bass**. Loudness
 starts enabled for a new calibration and keeps its setting across refits.
 
+The tracker keeps running with both of them off, for one more job. The
+calibrated output's own volume belongs at 100%; you turn the speakers behind it
+up and down. On laptops where plugging in headphones removes the speaker output,
+the volume keys can turn the calibrated output down instead. When the speakers
+return, the tracker moves that reduction to them, at the same loudness. It never
+unmutes anything. If the calibrated output is turned down or muted, or the
+speakers are muted or at zero, the panel says so.
+
 ### Which microphones can measure
 
 The list offers real capture devices and nothing else. A Bluetooth headset

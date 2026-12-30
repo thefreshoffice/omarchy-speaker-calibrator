@@ -410,14 +410,14 @@ def start_loudness_tracker():
     run(["systemctl", "--user", "start", "--no-block", LOUDNESS_SERVICE], check=False)
 
 
-def stop_loudness_tracker():
-    """Stop the tracker but leave it registered.
+def idle_loudness_tracker():
+    """Stop following the loudness, but keep the service that does it running.
 
-    The unit stays enabled between switches: unregistering costs about as long
-    as the rest of a toggle, and an enabled tracker that starts while the
-    compensation is off reads the profile and stops again on its own.
+    It reads from the profile that there is no contour to follow any more, and
+    it still has the calibrated output's own volume to put right when the
+    speakers come back (settle_filter_volume), whatever the profile asks for.
     """
-    run(["systemctl", "--user", "stop", "--no-block", LOUDNESS_SERVICE], check=False)
+    start_loudness_tracker()
 
 
 def forget_loudness_tracker():
@@ -474,10 +474,10 @@ def loudness_toggle():
     if needs_volume_tracker(profile):
         start_loudness_tracker()
     else:
-        stop_loudness_tracker()
+        idle_loudness_tracker()
     return {
         "loudness_compensation": wanted,
-        "tracker": "starting" if needs_volume_tracker(profile) else "stopping",
+        "tracker": "starting",
         "method": method,
         "message": ("Loudness compensation on, following the volume"
                     if wanted == "on" else "Loudness compensation off"),
@@ -567,9 +567,10 @@ def listening_sink(profile=None):
     Not this filter's own.  The volume keys deliberately resolve through a DSP
     sink to the device behind it, so that the keys move real loudness and the
     processing keeps seeing full-scale input; this filter's volume therefore
-    never moves, and reading it reports full volume however quiet the room is.
+    stays at full, and reading it reports that however quiet the room is.
     Following it would leave the contour flat at every setting, which is what
-    it did.
+    it did.  The keys only reach it while the speakers are gone, and
+    settle_filter_volume puts that right.
     """
     if profile is None:
         profile = load_profile(PROFILE)
@@ -1348,18 +1349,89 @@ def sink_description(name):
     return name
 
 
+def settle_filter_volume():
+    """Hand what the calibrated output is turned down by to the speakers.
+
+    Its own volume is meant to stay at 100%.  Where plugging in headphones
+    takes the speaker output away, the volume keys find no device behind the
+    filter and turn the filter itself down, and it is still down when the
+    speakers return.  The two volumes multiply, so moving the attenuation keeps
+    the loudness; the speakers go down first, so nothing jumps on the way.
+
+    Without the speakers it is left as it is: raised then, what the user turned
+    down would be forgotten and the speakers would come back at full.  A mute is
+    never touched.  False when the volumes could not be read or set.
+    """
+    speaker = listening_sink()
+    try:
+        sinks = pactl_json("sinks")
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        return False
+    ours = sink_volume_values(sinks, VIRTUAL_SINK)
+    theirs = sink_volume_values(sinks, speaker)
+    if speaker == VIRTUAL_SINK or ours is None or theirs is None or volume_near(ours, BASE_VOLUME, 0.1):
+        return True
+    # A filter turned above 100% goes back to it; that boost is not passed on.
+    shares = [min(value, BASE_VOLUME) for value in ours]
+    if len(shares) != len(theirs):
+        shares = [max(shares)] * len(theirs)
+    lowered = [round(share * value / BASE_VOLUME) for share, value in zip(shares, theirs)]
+    if not set_sink_volume(checked_sink_name(speaker), lowered):
+        return False
+    if not set_sink_volume(VIRTUAL_SINK, [BASE_VOLUME] * len(ours)):
+        # Left lowered, the next try would take the same attenuation off twice.
+        set_sink_volume(speaker, theirs)
+        return False
+    return True
+
+
+def output_silence(default):
+    """Why the calibration that should be heard is not, and if the panel can fix it.
+
+    The speakers' own mute and zero are the user's to undo, so those are only
+    said.  (None, False) when all is well or the sound goes elsewhere.
+    """
+    if default != VIRTUAL_SINK:
+        return None, False
+    sinks = pactl_json("sinks")
+    found = {item.get("name"): item for item in sinks}
+    reason = silenced_reason(found.get(VIRTUAL_SINK))
+    if reason is None:
+        values = sink_volume_values(sinks, VIRTUAL_SINK)
+        if values and min(values) < BASE_VOLUME and not volume_near(values, BASE_VOLUME, VOLUME_STEP_DB):
+            reason = f"is turned down to {round(100 * min(values) / BASE_VOLUME)}%"
+    if reason:
+        return (f"The calibrated output itself {reason}, so the speakers play too quietly or not at all. "
+                "It belongs at 100%, unmuted."), True
+    reason = silenced_reason(found.get(listening_sink()))
+    if reason:
+        return (f"The speaker output behind the calibration {reason}, so nothing is heard. "
+                "Unmute it or turn the volume up."), False
+    return None, False
+
+
 def use_calibrated_output():
     """Send the sound back through the calibration.
 
     Plugging in headphones or connecting a speaker moves the default output,
     which takes the filter out of the path.  Nothing is broken when that
     happens and nothing is changed behind the user's back; this is the way
-    back, asked for.
+    back, asked for.  Asked for, it has to be heard, so the calibrated output's
+    own volume and mute are put right as well.
     """
     if not any(item.get("name") == VIRTUAL_SINK for item in pactl_json("sinks")):
         raise SystemExit("The calibrated output is not running; install a calibration first.")
+    speaker = listening_sink()
+    if speaker != VIRTUAL_SINK and not sink_present(speaker):
+        raise SystemExit("The calibrated speakers are not available right now. If headphones are "
+                         "plugged in, unplug them and try again.")
+    if not settle_filter_volume():
+        raise SystemExit("The volume of the calibrated output could not be put right; try again.")
+    run(["pactl", "set-sink-mute", VIRTUAL_SINK, "0"], check=False)
     move_apps(VIRTUAL_SINK)
-    return {**status_payload(), "message": "Sound is going through the calibration again."}
+    payload = status_payload()
+    return {**payload, "message": "" if payload["outputWarning"]
+            else "Sound is going through the calibration again."}
 
 
 def move_apps(target):
@@ -1834,6 +1906,8 @@ def restart_tuning():
     run(["systemctl", "--user", "restart", SERVICE])
     if not wait_for_sink(VIRTUAL_SINK, 30):
         raise SystemExit("The tuning sink did not appear; inspect the user service status.")
+    # The sound server remembers the volume an earlier filter was left at.
+    settle_filter_volume()
     if not running:
         move_apps(VIRTUAL_SINK)
         return
@@ -2177,7 +2251,7 @@ def library_play(identifier):
     if needs_volume_tracker(profile):
         start_loudness_tracker()
     else:
-        stop_loudness_tracker()
+        idle_loudness_tracker()
     if entry["source"] == "measured":
         # The microphone comparison follows the calibration that plays.
         try:
@@ -4180,12 +4254,12 @@ def install_now(profile):
         raise SystemExit("This measurement failed its quality checks and cannot be installed.")
     profile["activation"] = install_profile(profile)
     profile["installed"] = True
-    # The tracker follows the profile that is now playing: started when it
-    # asks for compensation, stopped when it does not.
+    # The tracker follows the profile that is now playing, or only keeps the
+    # calibrated output's volume right when that asks for no compensation.
     if needs_volume_tracker(profile):
         start_loudness_tracker()
     else:
-        stop_loudness_tracker()
+        idle_loudness_tracker()
     return profile
 
 
@@ -4329,10 +4403,11 @@ def relevel(bass=None, loudness=None):
     method = activate_profile(profile)
     write_atomic(PROFILE, json.dumps(profile, indent=2) + "\n")
     tracking = needs_volume_tracker(profile)
-    if tracking and (method != "live" or not was_tracking):
-        start_loudness_tracker()
-    elif was_tracking and not tracking:
-        stop_loudness_tracker()
+    if method != "live" or tracking != was_tracking:
+        if tracking:
+            start_loudness_tracker()
+        else:
+            idle_loudness_tracker()
     proposal = load_profile(PROPOSAL)
     if (proposal and not proposal.get("imported")
             and proposal.get("created_at") == profile.get("created_at")):
@@ -6270,8 +6345,7 @@ def reinstall_profile(profile):
     write_atomic(HOST, HOST_TEXT)
     write_unit(UNIT, UNIT_TEXT)
     method = activate_profile(profile)
-    if needs_volume_tracker(profile):
-        start_loudness_tracker()
+    start_loudness_tracker()
     return method
 
 
@@ -6435,6 +6509,7 @@ def status_payload():
     active = run(["systemctl", "--user", "is-active", SERVICE], check=False, capture=True).stdout.strip()
     default = run(["pactl", "get-default-sink"], check=False, capture=True).stdout.strip()
     compare = compare_payload(profile)
+    warning, fixable = output_silence(default)
     payload = {"service": active or "inactive", "defaultSink": default or "unknown",
             # The fallback is a node name, which the device also chooses.
             "defaultSinkDescription": (short_label(sink_description(default))
@@ -6443,6 +6518,9 @@ def status_payload():
             "calibratedSink": VIRTUAL_SINK,
             "profile": profile, "proposal": proposal,
             "enabled": active == "active" and default == VIRTUAL_SINK and graph_kind() == "calibrator",
+            # Why the calibration cannot be heard, or None, and whether
+            # use-calibrated-output puts that right.
+            "outputWarning": warning, "outputFixable": fixable,
             # Whose graph the host is running, and whether a rendered tuning
             # is being heard through Omarchy's installer.
             "graph": graph_kind(),

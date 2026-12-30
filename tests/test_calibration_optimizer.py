@@ -2485,7 +2485,7 @@ class InstallDefaultsTests(unittest.TestCase):
     def test_a_new_calibration_follows_the_volume_by_default(self):
         self.assertEqual(speaker_calibrate.LOUDNESS_COMPENSATION_DEFAULT, "on")
 
-    def test_installing_starts_or_stops_the_tracker_to_match_the_profile(self):
+    def test_installing_starts_or_idles_the_tracker_to_match_the_profile(self):
         calls = []
         patches = [
             mock.patch.object(speaker_calibrate, "install_profile", lambda profile: "live"),
@@ -2493,14 +2493,14 @@ class InstallDefaultsTests(unittest.TestCase):
             mock.patch.object(speaker_calibrate, "sink_volume_db", lambda sink: 0.0),
             mock.patch.object(speaker_calibrate, "listening_sink", lambda profile: "sink"),
             mock.patch.object(speaker_calibrate, "start_loudness_tracker", lambda: calls.append("start")),
-            mock.patch.object(speaker_calibrate, "stop_loudness_tracker", lambda: calls.append("stop")),
+            mock.patch.object(speaker_calibrate, "idle_loudness_tracker", lambda: calls.append("idle")),
         ]
         for patch in patches:
             patch.start(); self.addCleanup(patch.stop)
         base = {"quality": {"accepted": True}, "fit": {"filters": []}, "speaker": {"name": "s"}}
         speaker_calibrate.install_now({**base, "loudness_compensation": "on"})
         speaker_calibrate.install_now({**base, "loudness_compensation": "off"})
-        self.assertEqual(calls, ["start", "stop"])
+        self.assertEqual(calls, ["start", "idle"])
 
 
 class VendorTrialTests(unittest.TestCase):

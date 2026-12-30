@@ -11,6 +11,11 @@ keys resolve through a DSP sink to the device behind it so that they move real
 loudness and the processing keeps seeing full-scale input, which means the
 filter's own volume sits at full however quiet the room is.
 
+Except while headphones have taken the speaker output away: the keys then turn
+the filter itself down, and it would stay down once the speakers are back.  So
+this also hands that attenuation to the speakers, and it does so whether or not
+there is a contour to follow.
+
 It holds one subscription open for the life of the service rather than
 resubscribing after every change: restarting it each time leaves a window in
 which a volume move is missed, and a missed move leaves the wrong contour
@@ -54,6 +59,9 @@ RAMP_INTERVAL_SECONDS = 0.02
 # level it ended at is applied once; the limit keeps a slider drag responsive.
 SETTLE_SECONDS = 0.12
 SETTLE_LIMIT_SECONDS = 0.6
+# pactl does not say when its subscription is up. Speakers that came back just
+# before it was would go unnoticed, so by then the volumes are read once more.
+SUBSCRIBE_SECONDS = 1.0
 
 
 def load_helper():
@@ -78,6 +86,8 @@ class Tracker:
         self.running = True
         self.session = None
         self.events = None
+        # Missing from an older helper and from the tests' stand-ins.
+        self.settle = getattr(helper, "settle_filter_volume", None)
 
     def stop(self, *_):
         self.running = False
@@ -207,8 +217,8 @@ class Tracker:
             # it builds on has to come from the same profile.
             self.input_gain = float(
                 (profile.get("fit") or {}).get("input_gain_linear", 1.0))
-            # The device behind the filter, not the filter: the volume keys
-            # resolve through it, so its own volume never moves.
+            # The device behind the filter, not the filter, whose own volume
+            # is kept at full.
             self.sink = self.helper.listening_sink(profile)
             self.profile_stamp = stamp
         return self.enabled
@@ -218,14 +228,21 @@ class Tracker:
         if self.helper.compare_state()["bypass"]:
             # The transparent graph owns the limiter gain until reactivation.
             self.applied_db = None
-            return True
+            if self.settle is None:
+                return True
+            follow = self.settle
+        else:
+            follow = self._follow_volume
         try:
             with self.helper.state_lock():
-                return self._follow_volume()
+                return follow()
         except SystemExit:
             return False
 
     def _follow_volume(self):
+        # First, so that the level read below is the one that is heard.
+        if self.settle is not None and not self.settle():
+            return False
         if not self.wanted():
             return self.apply(0.0, enabled=False) if self.applied_db is not None else True
         volume = self.helper.sink_volume_db(self.sink or self.helper.VIRTUAL_SINK)
@@ -234,11 +251,8 @@ class Tracker:
         return self.apply(volume)
 
     def run(self):
-        if not self.wanted():
-            # Started with the compensation switched off: the unit stays
-            # registered between switches, so this happens at every login that
-            # is not using it.  There is nothing to follow, so do not hold a
-            # subscription open for it.
+        if not self.wanted() and self.profile_stamp is None:
+            # No calibration at all, so no speakers to keep right either.
             return
         while self.running:
             if not self.follow_volume():
@@ -260,9 +274,17 @@ class Tracker:
         self.events = events
         try:
             out = events.stdout
+            look_again = time.monotonic() + SUBSCRIBE_SECONDS
             # Checked before every wait: a stop that arrived while the volume
             # was being followed found no subscription to end.
             while self.running:
+                if look_again is not None:
+                    ready, _, _ = select.select([out], [], [], max(0.0, look_again - time.monotonic()))
+                    if not ready:
+                        look_again = None
+                        if not self.follow_volume():
+                            return False
+                        continue
                 line = out.readline()
                 if not line:
                     return False
@@ -270,6 +292,7 @@ class Tracker:
                     return True
                 if b"on sink" not in line:
                     continue
+                look_again = None
                 # Let a burst of changes end before acting on it.
                 ended = False
                 deadline = time.monotonic() + SETTLE_LIMIT_SECONDS
