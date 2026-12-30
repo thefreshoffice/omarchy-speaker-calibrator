@@ -1279,6 +1279,10 @@ def _number(value):
     return f"{float(value):.4f}".rstrip("0").rstrip(".") or "0"
 
 
+# Asks the sound server not to give a node the volume and mute it remembered.
+RESTORE_OFF = "state.restore-props = false"
+
+
 def filter_config(sink, fit_payload, *, deep_bass=False,
                   loudness_compensation=False, sink_volume_db=0.0):
     """The filter-chain that is the calibrated output.
@@ -1367,7 +1371,7 @@ context.modules = [
       media.class = Audio/Sink
       node.nick = "{SINK_LABEL}"
       node.description = "{SINK_LABEL}"
-      state.restore-props = false
+      {RESTORE_OFF}
     }}
     playback.props = {{
       node.name = "{VIRTUAL_SINK}_output"
@@ -1376,7 +1380,7 @@ context.modules = [
       node.dont-move = true
       node.dont-fallback = true
       node.linger = true
-      state.restore-props = false
+      {RESTORE_OFF}
     }}
   }} }}
 ]
@@ -1881,6 +1885,33 @@ def running_target():
         return None
     match = re.search(r'^\s*target\.object = "([^"\\]+)"', text, re.MULTILINE)
     return match.group(1) if match else None
+
+
+def refresh_filter_file():
+    """Give a filter file written by an older version what it lacks; True when it was changed.
+
+    The file is only written when a setting changes, so a filter installed
+    before it asked not to be given a remembered volume and mute would go on
+    getting them at every start.  Those two lines are added and nothing else
+    is touched, and nothing is restarted: the file is read when the filter
+    next starts.
+    """
+    try:
+        text = read_text_bounded(FRAGMENT) or ""
+    except (OSError, ValueError):
+        return False
+    if not text.startswith(CALIBRATOR_HEADER) or "state.restore-props" in text:
+        return False
+    # Each of the two nodes' properties, up to the brace that closes them.
+    props = re.compile(r"^( *)((?:capture|playback)\.props = \{\n(?:\1 +\S.*\n)*)\1\}", re.MULTILINE)
+    fresh, nodes = props.subn(lambda found: f"{found[1]}{found[2]}{found[1]}  {RESTORE_OFF}\n{found[1]}}}", text)
+    if nodes != 2:
+        return False
+    try:
+        write_atomic(FRAGMENT, fresh)
+    except OSError:
+        return False
+    return True
 
 
 @contextlib.contextmanager

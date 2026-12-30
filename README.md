@@ -387,7 +387,9 @@ mixer, or by the volume keys while no output stood behind it, the tracker
 hands that to the speakers: the same loudness, speakers first, and a mute
 stays a mute. A slider that is still being dragged is handed on once, when it
 rests. A restart always brings the calibrated output up at 100%, because the
-sound server is told not to restore a volume or mute for it.
+sound server is told not to restore a volume or mute for it. A calibration
+installed by an older version gets that the first time the tracker starts, and
+it takes effect at the start after that; nothing is restarted for it.
 
 ### Which microphones can measure
 

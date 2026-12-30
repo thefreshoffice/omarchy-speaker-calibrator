@@ -330,10 +330,25 @@ class Tracker:
             return True
         return self.apply(volume)
 
+    def refresh_filter_file(self):
+        """Once, at the start: a filter file from an older version gets what it lacks.
+
+        Left for the next start while a measurement holds the state.
+        """
+        refresh = getattr(self.helper, "refresh_filter_file", None)
+        if refresh is None:
+            return
+        try:
+            with self.helper.state_lock():
+                refresh()
+        except SystemExit:
+            pass
+
     def run(self):
         if not self.wanted() and self.profile_stamp is None:
             # No calibration at all, so no speakers to keep right either.
             return
+        self.refresh_filter_file()
         while self.running:
             if not self.follow_volume():
                 self.pause()

@@ -327,6 +327,38 @@ class RestartTests(VolumeTestCase):
             body = graph.split(node + " = {", 1)[1].split("}", 1)[0]
             self.assertIn("state.restore-props = false", body, node)
 
+    def written_by_an_older_version(self):
+        """A filter file as it was before it asked, and as it is written now."""
+        graph = helper.filter_config(SPEAKER, {"input_gain_linear": 1.0, "filters": []})
+        older = "".join(line for line in graph.splitlines(keepends=True) if "state.restore-props" not in line)
+        self.assertEqual(graph.count("\n") - older.count("\n"), 2)
+        self.patch("FRAGMENT", self.root / "90-tuning.conf")
+        helper.FRAGMENT.write_text(older)
+        return graph, older
+
+    def test_a_filter_file_from_an_older_version_gets_it_and_nothing_else(self):
+        graph, _ = self.written_by_an_older_version()
+        sound = self.sound(filter=100, speaker=50)
+        self.assertTrue(helper.refresh_filter_file())
+        self.assertEqual(helper.FRAGMENT.read_text(), graph)
+        self.assertEqual(sound.services, [], "refreshing the file restarted something")
+        self.assertFalse(helper.refresh_filter_file(), "a file that has it was written again")
+
+    def test_a_file_that_is_not_the_plugins_own_is_left_as_it_is(self):
+        _, older = self.written_by_an_older_version()
+        for name, text in (("somebody else's", older.replace(helper.CALIBRATOR_HEADER, "# Written by hand")),
+                           ("another shape", older.replace("    playback.props = {", "    playback.props = { #")),
+                           ("empty", "")):
+            with self.subTest(name):
+                helper.FRAGMENT.write_text(text)
+                self.assertFalse(helper.refresh_filter_file())
+                self.assertEqual(helper.FRAGMENT.read_text(), text)
+
+    def test_no_filter_file_is_no_reason_to_write_one(self):
+        self.patch("FRAGMENT", self.root / "90-tuning.conf")
+        self.assertFalse(helper.refresh_filter_file())
+        self.assertFalse(helper.FRAGMENT.exists())
+
     def test_starting_the_calibration_moves_the_attenuation_to_the_speakers(self):
         for running, default in ((False, SPEAKER), (True, FILTER)):
             with self.subTest(running=running):
@@ -466,6 +498,44 @@ class SpeakersComeBackTests(FollowerTestCase):
         verbs = [verb for verb, unit in sound.services
                  if unit == helper.LOUDNESS_SERVICE and verb in ("start", "restart", "stop", "disable")]
         self.assertIn(verbs[-1:], (["start"], ["restart"]))
+
+
+class FollowerStartTests(FollowerTestCase):
+    """What the follower does once, before it follows anything."""
+
+    def older_filter_file(self):
+        graph = helper.filter_config(SPEAKER, {"input_gain_linear": 1.0, "filters": []})
+        self.patch("FRAGMENT", self.root / "90-tuning.conf")
+        helper.FRAGMENT.write_text(
+            "".join(line for line in graph.splitlines(keepends=True) if "state.restore-props" not in line))
+        return graph
+
+    def start_and_stop(self):
+        self.sound(filter=100, speaker=50)
+        self.tracker.running = False
+        self.tracker.run()
+
+    def test_a_filter_file_from_an_older_version_is_refreshed_at_the_start(self):
+        graph = self.older_filter_file()
+        self.start_and_stop()
+        self.assertEqual(helper.FRAGMENT.read_text(), graph)
+
+    def test_it_waits_for_the_next_start_while_a_measurement_holds_the_state(self):
+        graph = self.older_filter_file()
+
+        def busy():
+            raise SystemExit("Another calibration action is running.")
+
+        self.patch("state_lock", busy)
+        self.start_and_stop()
+        self.assertNotEqual(helper.FRAGMENT.read_text(), graph)
+
+    def test_without_a_calibration_nothing_is_written(self):
+        self.older_filter_file()
+        before = helper.FRAGMENT.read_text()
+        helper.PROFILE.unlink()
+        self.start_and_stop()
+        self.assertEqual(helper.FRAGMENT.read_text(), before)
 
 
 class HeadphonesTests(FollowerTestCase):
