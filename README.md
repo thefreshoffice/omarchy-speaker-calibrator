@@ -369,13 +369,25 @@ is the reference: it does nothing there and more the further down you play.
 It shares the background volume tracker with **Fuller bass**. Loudness
 starts enabled for a new calibration and keeps its setting across refits.
 
-The tracker keeps running with both of them off, for one more job. The
-calibrated output's own volume belongs at 100%; you turn the speakers behind it
-up and down. On laptops where plugging in headphones removes the speaker output,
-the volume keys can turn the calibrated output down instead. When the speakers
-return, the tracker moves that reduction to them, at the same loudness. It never
-unmutes anything. If the calibrated output is turned down or muted, or the
-speakers are muted or at zero, the panel says so.
+The tracker keeps running with both of them off, for one more job: keeping
+the calibrated output itself out of the way.
+
+While headphones play in the speakers' place, the sound is theirs. Laptops do
+this in two ways: most switch the port of an output the speakers and the jack
+share, others remove the speaker output and add a headphone output of the same
+sound card. Either way the tracker makes that output the default, so the
+headphones never get the speakers' correction and the volume keys reach them.
+Unplug them and the sound returns to the calibrated speakers, unless you chose
+another output in the meantime. Only headphones on the speakers' own sound
+card count; a monitor or a Bluetooth speaker stays yours to choose.
+
+The calibrated output's own volume belongs at 100%, unmuted; you turn the
+speakers behind it up and down. If it is turned down or muted anyway, in a
+mixer, or by the volume keys while no output stood behind it, the tracker
+hands that to the speakers: the same loudness, speakers first, and a mute
+stays a mute. A slider that is still being dragged is handed on once, when it
+rests. A restart always brings the calibrated output up at 100%, because the
+sound server is told not to restore a volume or mute for it.
 
 ### Which microphones can measure
 

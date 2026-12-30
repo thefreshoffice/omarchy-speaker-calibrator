@@ -1742,36 +1742,6 @@ Panel {
               onClicked: service.openRegistryPage(sharedUrl)
             }
 
-            // The calibration is in the path and still cannot be heard: its
-            // output, or the speakers behind it, are turned down or muted.
-            Column {
-              width: parent.width
-              spacing: Style.space(6)
-              visible: !!service.status.outputWarning
-
-              Text {
-                textFormat: Text.PlainText
-                width: parent.width
-                text: String(service.status.outputWarning || "")
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                wrapMode: Text.WordWrap
-              }
-
-              Button {
-                visible: service.status.outputFixable === true
-                width: parent.width
-                bordered: true
-                iconText: "󰓃"
-                text: "Fix the calibrated output's volume"
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                enabled: !service.busy
-                onClicked: service.useCalibratedOutput()
-              }
-            }
-
             // Headphones or a speaker taking the default output is the
             // usual reason the calibration is not in the path.  Nothing has
             // failed, so say so plainly and offer the way back rather than
@@ -1796,6 +1766,9 @@ Panel {
               }
 
               Button {
+                // Not while headphones play in the speakers' place: there
+                // is nothing to go back to until they are unplugged.
+                visible: service.status.speakersAway !== true
                 width: parent.width
                 bordered: true
                 iconText: "󰓃"

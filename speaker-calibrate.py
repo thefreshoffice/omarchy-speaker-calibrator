@@ -414,8 +414,9 @@ def idle_loudness_tracker():
     """Stop following the loudness, but keep the service that does it running.
 
     It reads from the profile that there is no contour to follow any more, and
-    it still has the calibrated output's own volume to put right when the
-    speakers come back (settle_filter_volume), whatever the profile asks for.
+    it still keeps the calibrated output itself out of the way, whatever the
+    profile asks for: at 100% and unmuted (settle_filter_volume), and not the
+    default output while headphones play (step_aside).
     """
     start_loudness_tracker()
 
@@ -423,6 +424,9 @@ def idle_loudness_tracker():
 def forget_loudness_tracker():
     """Stop the tracker and unregister it, for when the plugin is switched off."""
     run(["systemctl", "--user", "disable", "--now", LOUDNESS_SERVICE], check=False)
+    # Nobody is left to take the sound back from the headphones, and a note
+    # found later would take it from wherever the user has put it by then.
+    forget_stepped_aside()
 
 
 def dynamic_bass_controls(fit, volume_db):
@@ -569,8 +573,8 @@ def listening_sink(profile=None):
     processing keeps seeing full-scale input; this filter's volume therefore
     stays at full, and reading it reports that however quiet the room is.
     Following it would leave the contour flat at every setting, which is what
-    it did.  The keys only reach it while the speakers are gone, and
-    settle_filter_volume puts that right.
+    it did.  The keys only reach it while the speakers are gone and nothing
+    plays in their place, and settle_filter_volume puts that right.
     """
     if profile is None:
         profile = load_profile(PROFILE)
@@ -739,17 +743,59 @@ class DeviceSilenced(ValueError):
     """A speaker or microphone is muted or at zero volume; nothing was played."""
 
 
-def refuse_headphone_port(sink):
+def on_headphone_port(sink):
     """The speakers and headphone jack can share a sink. Only its active port counts."""
-    active = sink.get("active_port")
+    active = sink.get("active_port") if isinstance(sink, dict) else None
     if not isinstance(active, str) or not active:
-        return
-    if re.fullmatch(r"analog-output-headphones(?:-[0-9]+)?", active) or any(
+        return False
+    return bool(re.fullmatch(r"analog-output-headphones(?:-[0-9]+)?", active)) or any(
         isinstance(port, dict) and port.get("name") == active
         and str(port.get("type")).lower() in ("headphones", "headset")
         for port in sink.get("ports") or []
-    ):
+    )
+
+
+def refuse_headphone_port(sink):
+    if on_headphone_port(sink):
         raise ValueError("The speaker output is using headphones. Unplug them or select the speaker port and measure again.")
+
+
+def headphones_instead(sinks, speaker):
+    """The output where headphones play in the speakers' place, or None.
+
+    Laptops do this in two ways.  Most keep one output and switch its port to
+    the headphone jack: that output itself is returned.  Others remove the
+    speaker output and put a headphone output of the same sound card in its
+    place: that one is returned.  Nothing else counts, so a monitor, a
+    Bluetooth speaker or a card switched to another profile is never chosen
+    here; where the sound goes then is the user's choice, as it always was.
+    """
+    own = next((item for item in sinks if item.get("name") == speaker), None)
+    if own is not None:
+        return speaker if on_headphone_port(own) else None
+    best = None
+    for item in sinks:
+        name = item.get("name")
+        card = (item.get("properties") or {}).get("device.name")
+        if not (isinstance(name, str) and SINK_NAME_PATTERN.fullmatch(name) and isinstance(card, str)
+                and card.startswith("alsa_card.") and name.startswith("alsa_output.")
+                # The same sound card: its outputs are all named after it.
+                and str(speaker).startswith("alsa_output." + card[len("alsa_card."):] + ".")
+                and on_headphone_port(item)):
+            continue
+        active = next((port for port in item.get("ports") or []
+                       if isinstance(port, dict) and port.get("name") == item.get("active_port")), {})
+        if active.get("availability") == "not available":
+            continue
+        if best is None or name < best:
+            best = name
+    return best
+
+
+def speakers_away(sinks, speaker):
+    """Whether the calibrated speakers cannot be heard now: gone, or switched to headphones."""
+    own = next((item for item in sinks if item.get("name") == speaker), None)
+    return own is None or on_headphone_port(own)
 
 
 def refuse_silenced_devices(sink_names, mic_name):
@@ -1233,6 +1279,13 @@ def _number(value):
 
 def filter_config(sink, fit_payload, *, deep_bass=False,
                   loudness_compensation=False, sink_volume_db=0.0):
+    """The filter-chain that is the calibrated output.
+
+    Both of its nodes ask the sound server not to restore their volume and
+    mute (state.restore-props).  It stores them per name and gave a filter
+    that was once turned down or muted the same again at every start, which
+    is why neither a restart nor a reinstall brought the sound back.
+    """
     sink = checked_sink_name(sink)
     controls = graph_controls(
         fit_payload, deep_bass=deep_bass,
@@ -1312,6 +1365,7 @@ context.modules = [
       media.class = Audio/Sink
       node.nick = "{SINK_LABEL}"
       node.description = "{SINK_LABEL}"
+      state.restore-props = false
     }}
     playback.props = {{
       node.name = "{VIRTUAL_SINK}_output"
@@ -1320,6 +1374,7 @@ context.modules = [
       node.dont-move = true
       node.dont-fallback = true
       node.linger = true
+      state.restore-props = false
     }}
   }} }}
 ]
@@ -1349,34 +1404,49 @@ def sink_description(name):
     return name
 
 
-def settle_filter_volume():
-    """Hand what the calibrated output is turned down by to the speakers.
+def set_sink_mute(name, muted):
+    return run(["pactl", "set-sink-mute", name, "1" if muted else "0"],
+               check=False, capture=True).returncode == 0
 
-    Its own volume is meant to stay at 100%.  Where plugging in headphones
-    takes the speaker output away, the volume keys find no device behind the
-    filter and turn the filter itself down, and it is still down when the
-    speakers return.  The two volumes multiply, so moving the attenuation keeps
-    the loudness; the speakers go down first, so nothing jumps on the way.
 
-    Without the speakers it is left as it is: raised then, what the user turned
-    down would be forgotten and the speakers would come back at full.  A mute is
-    never touched.  False when the volumes could not be read or set.
+def settle_filter_volume(sinks=None, *, mute=True):
+    """Hand what the calibrated output is turned down by, and its mute, to the speakers.
+
+    Its own volume is meant to stay at 100%, unmuted.  Where plugging in
+    headphones takes the speaker output away, the volume keys find no device
+    behind the filter and turn or mute the filter itself, and it is still that
+    way when the speakers return.  The two volumes multiply, so moving the
+    attenuation keeps the loudness; the speakers go down first, so nothing
+    jumps on the way.  A mute moves the same way, speakers first: the mute key
+    reaches the speakers and not the filter, so a muted filter could only be
+    undone in a mixer.
+
+    While the speakers are away it is left as it is: raised then, what the user
+    turned down would be forgotten and the speakers would come back at full.
+    False when the volumes could not be read or set.
     """
     speaker = listening_sink()
-    try:
-        sinks = pactl_json("sinks")
-    except (subprocess.CalledProcessError, ValueError, OSError):
-        return False
+    if sinks is None:
+        try:
+            sinks = pactl_json("sinks")
+        except (subprocess.CalledProcessError, ValueError, OSError):
+            return False
     ours = sink_volume_values(sinks, VIRTUAL_SINK)
     theirs = sink_volume_values(sinks, speaker)
-    if speaker == VIRTUAL_SINK or ours is None or theirs is None or volume_near(ours, BASE_VOLUME, 0.1):
+    if speaker == VIRTUAL_SINK or ours is None or theirs is None or speakers_away(sinks, speaker):
+        return True
+    speaker = checked_sink_name(speaker)
+    if mute and any(item.get("name") == VIRTUAL_SINK and item.get("mute") is True for item in sinks):
+        if not set_sink_mute(speaker, True) or not set_sink_mute(VIRTUAL_SINK, False):
+            return False
+    if volume_near(ours, BASE_VOLUME, 0.1):
         return True
     # A filter turned above 100% goes back to it; that boost is not passed on.
     shares = [min(value, BASE_VOLUME) for value in ours]
     if len(shares) != len(theirs):
         shares = [max(shares)] * len(theirs)
     lowered = [round(share * value / BASE_VOLUME) for share, value in zip(shares, theirs)]
-    if not set_sink_volume(checked_sink_name(speaker), lowered):
+    if not set_sink_volume(speaker, lowered):
         return False
     if not set_sink_volume(VIRTUAL_SINK, [BASE_VOLUME] * len(ours)):
         # Left lowered, the next try would take the same attenuation off twice.
@@ -1385,29 +1455,76 @@ def settle_filter_volume():
     return True
 
 
-def output_silence(default):
-    """Why the calibration that should be heard is not, and if the panel can fix it.
+# Where the sound was sent while headphones played, to take back only that.
+STEPPED_ASIDE = DATA / "stepped-aside.json"
 
-    The speakers' own mute and zero are the user's to undo, so those are only
-    said.  (None, False) when all is well or the sound goes elsewhere.
+
+def stepped_aside_to():
+    try:
+        note = json.loads(read_text_bounded(STEPPED_ASIDE, 4096, missing_ok=True) or "null")
+    except (OSError, ValueError, RecursionError):
+        return None
+    name = note.get("to") if isinstance(note, dict) else None
+    return name if isinstance(name, str) and SINK_NAME_PATTERN.fullmatch(name) else None
+
+
+def forget_stepped_aside():
+    with contextlib.suppress(OSError):
+        STEPPED_ASIDE.unlink()
+
+
+def step_aside(sinks=None):
+    """Let headphones have the sound while they play in the speakers' place.
+
+    The calibration belongs to the speakers it measured.  As the default
+    output it kept the sound while headphones were in: through the speakers'
+    correction where they share an output, and nowhere at all where the
+    speaker output is gone, which is when the volume keys ended up on the
+    filter.  So while headphones play instead, the default output becomes
+    theirs, and the keys and the sound follow it.
+
+    When the speakers are back the default returns to the calibration, but
+    only from where this sent it: an output the user chose meanwhile stays.
+    Where the headphone output disappears again the sound server falls back
+    to the calibration by itself.  Where it is the speakers' own output, the
+    sound server may not have gone back to it yet when this looks, so the
+    calibration is chosen again whichever of the two is the default.  False
+    when the outputs could not be read.
     """
-    if default != VIRTUAL_SINK:
-        return None, False
-    sinks = pactl_json("sinks")
-    found = {item.get("name"): item for item in sinks}
-    reason = silenced_reason(found.get(VIRTUAL_SINK))
-    if reason is None:
-        values = sink_volume_values(sinks, VIRTUAL_SINK)
-        if values and min(values) < BASE_VOLUME and not volume_near(values, BASE_VOLUME, VOLUME_STEP_DB):
-            reason = f"is turned down to {round(100 * min(values) / BASE_VOLUME)}%"
-    if reason:
-        return (f"The calibrated output itself {reason}, so the speakers play too quietly or not at all. "
-                "It belongs at 100%, unmuted."), True
-    reason = silenced_reason(found.get(listening_sink()))
-    if reason:
-        return (f"The speaker output behind the calibration {reason}, so nothing is heard. "
-                "Unmute it or turn the volume up."), False
-    return None, False
+    speaker = listening_sink()
+    if speaker == VIRTUAL_SINK:
+        return True
+    try:
+        if sinks is None:
+            sinks = pactl_json("sinks")
+        if not any(item.get("name") == VIRTUAL_SINK for item in sinks):
+            return True
+
+        def default():
+            return run(["pactl", "get-default-sink"], check=False, capture=True).stdout.strip()
+
+        if not speakers_away(sinks, speaker):
+            sent = stepped_aside_to()
+            if sent is not None:
+                if (any(item.get("name") == sent for item in sinks)
+                        and default() in (sent, VIRTUAL_SINK)):
+                    run(["pactl", "set-default-sink", VIRTUAL_SINK], check=False)
+                forget_stepped_aside()
+            return True
+        other = headphones_instead(sinks, speaker)
+        if other is None or default() != VIRTUAL_SINK:
+            return True
+        if run(["pactl", "set-default-sink", checked_sink_name(other)], check=False).returncode != 0:
+            return False
+        secure_directory(DATA)
+        write_atomic(STEPPED_ASIDE, json.dumps({"to": other}) + "\n")
+        # A stream somebody pinned to the calibrated output would stay on it,
+        # unheard.  Moved to the default it is no longer pinned, and follows.
+        for index in streams_on(VIRTUAL_SINK):
+            run(["pactl", "move-sink-input", str(index), "@DEFAULT_SINK@"], check=False)
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        return False
+    return True
 
 
 def use_calibrated_output():
@@ -1417,21 +1534,21 @@ def use_calibrated_output():
     which takes the filter out of the path.  Nothing is broken when that
     happens and nothing is changed behind the user's back; this is the way
     back, asked for.  Asked for, it has to be heard, so the calibrated output's
-    own volume and mute are put right as well.
+    own volume is put right and its own mute is dropped, not handed on.
     """
-    if not any(item.get("name") == VIRTUAL_SINK for item in pactl_json("sinks")):
+    sinks = pactl_json("sinks")
+    if not any(item.get("name") == VIRTUAL_SINK for item in sinks):
         raise SystemExit("The calibrated output is not running; install a calibration first.")
     speaker = listening_sink()
-    if speaker != VIRTUAL_SINK and not sink_present(speaker):
+    if speaker != VIRTUAL_SINK and speakers_away(sinks, speaker):
         raise SystemExit("The calibrated speakers are not available right now. If headphones are "
                          "plugged in, unplug them and try again.")
-    if not settle_filter_volume():
+    if not settle_filter_volume(sinks, mute=False):
         raise SystemExit("The volume of the calibrated output could not be put right; try again.")
     run(["pactl", "set-sink-mute", VIRTUAL_SINK, "0"], check=False)
+    forget_stepped_aside()
     move_apps(VIRTUAL_SINK)
-    payload = status_payload()
-    return {**payload, "message": "" if payload["outputWarning"]
-            else "Sound is going through the calibration again."}
+    return {**status_payload(), "message": "Sound is going through the calibration again."}
 
 
 def move_apps(target):
@@ -1906,7 +2023,8 @@ def restart_tuning():
     run(["systemctl", "--user", "restart", SERVICE])
     if not wait_for_sink(VIRTUAL_SINK, 30):
         raise SystemExit("The tuning sink did not appear; inspect the user service status.")
-    # The sound server remembers the volume an earlier filter was left at.
+    # A filter written by an older version was given back the volume and mute
+    # the sound server remembered for it.
     settle_filter_volume()
     if not running:
         move_apps(VIRTUAL_SINK)
@@ -6509,7 +6627,11 @@ def status_payload():
     active = run(["systemctl", "--user", "is-active", SERVICE], check=False, capture=True).stdout.strip()
     default = run(["pactl", "get-default-sink"], check=False, capture=True).stdout.strip()
     compare = compare_payload(profile)
-    warning, fixable = output_silence(default)
+    speaker = listening_sink(profile)
+    try:
+        away = bool(profile) and speaker != VIRTUAL_SINK and speakers_away(pactl_json("sinks"), speaker)
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        away = False
     payload = {"service": active or "inactive", "defaultSink": default or "unknown",
             # The fallback is a node name, which the device also chooses.
             "defaultSinkDescription": (short_label(sink_description(default))
@@ -6518,9 +6640,9 @@ def status_payload():
             "calibratedSink": VIRTUAL_SINK,
             "profile": profile, "proposal": proposal,
             "enabled": active == "active" and default == VIRTUAL_SINK and graph_kind() == "calibrator",
-            # Why the calibration cannot be heard, or None, and whether
-            # use-calibrated-output puts that right.
-            "outputWarning": warning, "outputFixable": fixable,
+            # Gone, or switched to headphones: there is no way back to the
+            # calibration to offer until they return.
+            "speakersAway": away,
             # Whose graph the host is running, and whether a rendered tuning
             # is being heard through Omarchy's installer.
             "graph": graph_kind(),

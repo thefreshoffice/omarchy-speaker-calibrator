@@ -1,10 +1,11 @@
 #!/usr/bin/python3
-"""The calibrated output's own volume, which is meant to stay at 100%.
+"""The calibrated output itself, which is meant to stay out of the way.
 
 While headphones are in, some laptops have no speaker output at all.  The
 volume keys then find nothing behind the filter and turn the filter itself
-down, and it is still down when the speakers come back: the calibration plays,
-and nobody hears it.
+down or mute it, and it is still that way when the speakers come back: the
+calibration plays, and nobody hears it.  So its own volume stays at 100%,
+unmuted, and while headphones play it is not the default output.
 """
 
 import contextlib
@@ -38,6 +39,11 @@ tracker_module = load("loudness_tracker_volume", "loudness-tracker.py")
 FILTER = helper.VIRTUAL_SINK
 SPEAKER = "alsa_output.pci-test.HiFi__Speaker__sink"
 HEADPHONES = "alsa_output.pci-test.HiFi__Headphones__sink"
+MONITOR = "alsa_output.pci-test.HiFi__HDMI1__sink"
+BLUETOOTH = "bluez_output.00_11_22_33_44_55.1"
+OTHER_CARD = "alsa_output.usb-test.HiFi__Headphones__sink"
+SPEAKER_PORT = "[Out] Speaker"
+HEADPHONE_PORT = "[Out] Headphones"
 FULL = 65536
 # One percent, for what rounding does to a volume.
 ROUNDING = FULL // 100
@@ -51,32 +57,68 @@ class FakeSound:
     """A sound server that remembers its volumes, and how loud the speakers got."""
 
     def __init__(self, *, default=FILTER, **volumes):
-        names = {"filter": FILTER, "speaker": SPEAKER, "headphones": HEADPHONES}
-        self.default = default
-        self.volumes, self.muted = {}, set()
+        names = {"filter": FILTER, "speaker": SPEAKER, "headphones": HEADPHONES, "monitor": MONITOR,
+                 "bluetooth": BLUETOOTH, "other_card": OTHER_CARD}
+        # The outputs chosen so far, the last one first: the sound server
+        # plays on the first of them that is there.
+        self.chosen = [default] if default == FILTER else [default, FILTER]
+        self.volumes, self.muted, self.ports, self.unavailable = {}, set(), {}, set()
         for key, value in volumes.items():
             self.plug(names[key], *(value if isinstance(value, tuple) else (value,) * 2))
         self.heard = []
         self.services = []      # what systemd was asked, verb and unit
+        self.streams = []       # application streams, as index and sink name
+        self.moved = []         # what move-sink-input was asked
+
+    @property
+    def default(self):
+        """The first output chosen that is there, and not on a jack with nothing in it."""
+        return next((name for name in self.chosen if name in self.volumes
+                     and not (name in self.unavailable and self.ports.get(name) == HEADPHONE_PORT)),
+                    next(iter(self.volumes), ""))
 
     def plug(self, name, *percents):
         self.volumes[name] = [percent(value) for value in percents]
+        self.ports.setdefault(name, HEADPHONE_PORT if "Headphones" in name else
+                              SPEAKER_PORT if name == SPEAKER else None)
 
     def unplug(self, name):
         del self.volumes[name]
 
+    def port(self, name, port):
+        """The jack of an output that the speakers and headphones share."""
+        self.ports[name] = port
+
     def loudness(self):
-        """Both volumes together, per channel, as one raw volume."""
+        """Both volumes together, per channel, as one raw volume; nothing while muted."""
+        if self.muted & {FILTER, SPEAKER} or self.ports.get(SPEAKER) != SPEAKER_PORT:
+            return [0, 0]
         return [round(a * b / FULL) for a, b in zip(self.volumes[FILTER], self.volumes[SPEAKER])]
 
+    def sink(self, index, name, values):
+        item = {"index": index, "name": name, "description": name, "mute": name in self.muted,
+                "base_volume": {"value": FULL}, "properties": {"object.id": str(index)},
+                "volume": {side: {"value": value, "value_percent": f"{value * 100 // FULL}%"}
+                           for side, value in zip(("front-left", "front-right"), values)}}
+        if name.startswith("alsa_output."):
+            item["properties"]["device.name"] = "alsa_card." + name[len("alsa_output."):].rsplit(".", 1)[0]
+        if self.ports.get(name):
+            item["active_port"] = self.ports[name]
+            item["ports"] = [
+                {"name": SPEAKER_PORT, "type": "Speaker", "availability": "availability unknown"},
+                {"name": HEADPHONE_PORT, "type": "Headphones",
+                 "availability": "not available" if name in self.unavailable else "available"}]
+        return item
+
     def pactl_json(self, kind):
+        if kind == "sink-inputs":
+            order = list(self.volumes)
+            return [{"index": index, "sink": order.index(name) + 1,
+                     "properties": {"application.name": "Music"}}
+                    for index, name in self.streams if name in order]
         if kind != "sinks":
             return []
-        return [{"index": index, "name": name, "description": name, "mute": name in self.muted,
-                 "base_volume": {"value": FULL}, "properties": {"object.id": str(index)},
-                 "volume": {side: {"value": value, "value_percent": f"{value * 100 // FULL}%"}
-                            for side, value in zip(("front-left", "front-right"), values)}}
-                for index, (name, values) in enumerate(self.volumes.items(), 1)]
+        return [self.sink(index, name, values) for index, (name, values) in enumerate(self.volumes.items(), 1)]
 
     def run(self, args, **options):
         def answer(code=0, out=""):
@@ -91,12 +133,13 @@ class FakeSound:
         if command == "get-default-sink":
             return answer(out=self.default + "\n")
         if command == "move-sink-input":
+            self.moved.append(tuple(rest))
             return answer()
         name = rest[0]
         if name not in self.volumes:
             return answer(1)
         if command == "set-default-sink":
-            self.default = name
+            self.chosen = [name] + [other for other in self.chosen if other != name]
         elif command == "get-sink-volume":
             return answer(out="Volume: " + ", ".join(
                 f"front: {value} / {value * 100 // FULL}% / "
@@ -104,6 +147,8 @@ class FakeSound:
                 for value in self.volumes[name]))
         elif command == "set-sink-mute":
             (self.muted.add if rest[1] in ("1", "yes", "true") else self.muted.discard)(name)
+            if SPEAKER in self.volumes:
+                self.heard.append(max(self.loudness()))
         elif command == "set-sink-volume":
             values = [percent(float(value[:-1])) if value.endswith("%") else int(value) for value in rest[1:]]
             self.volumes[name] = values * 2 if len(values) == 1 else values
@@ -125,6 +170,8 @@ class VolumeTestCase(unittest.TestCase):
             "loudness_compensation": "on", "fit": {"input_gain_linear": 1.0, "filters": []}}))
         self.patch("PROFILE", path)
         self.patch("STATUS_CACHE", self.root / "status-cache.json")
+        self.patch("DATA", self.root)
+        self.patch("STEPPED_ASIDE", self.root / "stepped-aside.json")
 
     def patch(self, name, value):
         patcher = mock.patch.object(helper, name, value)
@@ -160,48 +207,29 @@ class PanelTestCase(VolumeTestCase):
         self.patch("unusable_microphones", lambda: [])
 
 
-class StatusWarningTests(PanelTestCase):
-    """A calibration nobody can hear must not be reported as simply on.
+class StatusTests(PanelTestCase):
+    """What the panel is told about the speakers behind the calibration."""
 
-    ``outputWarning`` is a sentence for the panel, or None when all is well.
-    """
-
-    def warning(self, sound):
-        payload = helper.status_payload()
-        self.assertEqual(payload["enabled"], sound.default == FILTER)
-        self.fixable = payload.get("outputFixable")
-        return payload.get("outputWarning")
-
-    def test_a_calibrated_output_turned_down_is_reported(self):
-        for volume in (10, (100, 50)):
-            with self.subTest(volume):
-                self.assertTrue(self.warning(self.sound(filter=volume, speaker=100)))
-                self.assertTrue(self.fixable)
-
-    def test_a_muted_calibrated_output_is_reported(self):
-        sound = self.sound(filter=100, speaker=50)
-        sound.muted.add(FILTER)
-        self.assertTrue(self.warning(sound))
-
-    def test_speakers_at_zero_behind_the_calibration_are_reported(self):
-        self.assertTrue(self.warning(self.sound(filter=100, speaker=0)))
-        self.assertFalse(self.fixable, "the speakers' own volume is the user's to raise")
-
-    def test_muted_speakers_behind_the_calibration_are_reported(self):
-        sound = self.sound(filter=100, speaker=50)
-        sound.muted.add(SPEAKER)
-        self.assertTrue(self.warning(sound))
-
-    def test_only_a_calibration_that_should_be_heard_is_reported(self):
-        for wanted, volumes in (
-            (True, dict(filter=10, speaker=100)),
-            # An ordinary quiet evening: the speakers are down, the filter is not.
-            (False, dict(filter=100, speaker=20)),
-            # Playing on headphones; the filter is not in the path at all.
-            (False, dict(filter=10, headphones=20, default=HEADPHONES)),
-        ):
+    def test_speakers_that_can_play_are_not_away(self):
+        for volumes in (dict(filter=100, speaker=50), dict(filter=10, speaker=0)):
             with self.subTest(**volumes):
-                self.assertEqual(bool(self.warning(self.sound(**volumes))), wanted)
+                self.sound(**volumes)
+                self.assertIs(helper.status_payload()["speakersAway"], False)
+
+    def test_speakers_gone_or_switched_to_headphones_are_away(self):
+        gone = self.sound(filter=100, headphones=20, default=HEADPHONES)
+        self.assertIs(helper.status_payload()["speakersAway"], True)
+        shared = self.sound(filter=100, speaker=50)
+        shared.port(SPEAKER, HEADPHONE_PORT)
+        self.assertIs(helper.status_payload()["speakersAway"], True)
+        self.assertIn(FILTER, gone.volumes)
+
+    def test_a_mute_or_a_low_volume_adds_no_sentence_to_the_panel(self):
+        sound = self.sound(filter=100, speaker=0)
+        sound.muted.add(SPEAKER)
+        payload = helper.status_payload()
+        self.assertTrue(payload["enabled"])
+        self.assertNotIn("outputWarning", payload)
 
 
 class PlayThroughCalibrationTests(PanelTestCase):
@@ -226,7 +254,8 @@ class PlayThroughCalibrationTests(PanelTestCase):
         sound = self.sound(filter=100, speaker=50, headphones=20, default=HEADPHONES)
         sound.muted.add(FILTER)
         helper.use_calibrated_output()
-        self.assertNotIn(FILTER, sound.muted)
+        # Asked for by name, so it is heard: this mute is dropped, not handed on.
+        self.assertEqual(sound.muted, set())
         self.assert_volume(sound, SPEAKER, 50, 50)
 
     def test_without_the_speakers_it_says_so_and_leaves_the_headphones_playing(self):
@@ -234,6 +263,13 @@ class PlayThroughCalibrationTests(PanelTestCase):
         with self.assertRaisesRegex(SystemExit, "(?i)speaker"):
             helper.use_calibrated_output()
         self.assertEqual(sound.default, HEADPHONES)
+
+    def test_with_headphones_on_the_speakers_own_output_it_says_so_too(self):
+        sound = self.sound(filter=100, speaker=50, default=SPEAKER)
+        sound.port(SPEAKER, HEADPHONE_PORT)
+        with self.assertRaisesRegex(SystemExit, "(?i)headphones"):
+            helper.use_calibrated_output()
+        self.assertEqual(sound.default, SPEAKER)
 
 
 class SettleTests(VolumeTestCase):
@@ -251,9 +287,45 @@ class SettleTests(VolumeTestCase):
         self.assert_volume(sound, FILTER, 100, 100)
         self.assert_volume(sound, SPEAKER, 80, 80)
 
+    def test_a_mute_on_the_filter_goes_to_the_speakers_without_a_sound(self):
+        # The mute key only reaches the speakers, so it could never undo this one.
+        for volume in (100, 20):
+            with self.subTest(filter=volume):
+                sound = self.sound(filter=volume, speaker=60)
+                sound.muted.add(FILTER)
+                self.assertTrue(helper.settle_filter_volume())
+                self.assertEqual(sound.muted, {SPEAKER})
+                self.assert_volume(sound, FILTER, 100, 100)
+                self.assert_volume(sound, SPEAKER, 60 * volume / 100, 60 * volume / 100)
+                self.assertEqual(max(sound.heard), 0, "something was heard while a mute was moved")
+
+    def test_speakers_that_cannot_be_muted_leave_the_filter_muted(self):
+        sound = self.sound(filter=100, speaker=60)
+        sound.muted.add(FILTER)
+        set_mute = helper.set_sink_mute
+        self.patch("set_sink_mute", lambda name, muted: name != SPEAKER and set_mute(name, muted))
+        self.assertFalse(helper.settle_filter_volume())
+        self.assertEqual(sound.muted, {FILTER})
+
+    def test_headphones_on_the_speakers_own_output_get_none_of_it(self):
+        # The volume there is the headphones' own while they are plugged in.
+        sound = self.sound(filter=10, speaker=80)
+        sound.muted.add(FILTER)
+        sound.port(SPEAKER, HEADPHONE_PORT)
+        self.assertTrue(helper.settle_filter_volume())
+        self.assert_volume(sound, FILTER, 10, 10)
+        self.assert_volume(sound, SPEAKER, 80, 80)
+        self.assertEqual(sound.muted, {FILTER})
+
 
 class RestartTests(VolumeTestCase):
     """The sound server remembers the filter's volume across a reinstall."""
+
+    def test_the_filter_asks_not_to_be_given_what_was_remembered(self):
+        graph = helper.filter_config(SPEAKER, {"input_gain_linear": 1.0, "filters": []})
+        for node in ("capture.props", "playback.props"):
+            body = graph.split(node + " = {", 1)[1].split("}", 1)[0]
+            self.assertIn("state.restore-props = false", body, node)
 
     def test_starting_the_calibration_moves_the_attenuation_to_the_speakers(self):
         for running, default in ((False, SPEAKER), (True, FILTER)):
@@ -284,6 +356,11 @@ class FollowerTestCase(VolumeTestCase):
         sleep.start()
         self.addCleanup(sleep.stop)
         self.tracker = tracker_module.Tracker(helper)
+        self.now = 1000.0
+        self.tracker.clock = lambda: self.now
+
+    def later(self, seconds=5.0):
+        self.now += seconds
 
     def loudness_off(self):
         profile = json.loads(helper.PROFILE.read_text())
@@ -307,11 +384,12 @@ class SpeakersComeBackTests(FollowerTestCase):
 
         sound.unplug(SPEAKER)                    # headphones in
         sound.plug(HEADPHONES, 20, 20)
-        sound.volumes[FILTER] = [percent(10)] * 2     # the volume keys
+        sound.volumes[FILTER] = [percent(10)] * 2     # the volume keys, quicker than this
         self.assertTrue(self.tracker.follow_volume())
         # Raised now, the 10% would be forgotten and the speakers come back at full.
         self.assert_volume(sound, FILTER, 10, 10)
 
+        self.later()
         sound.unplug(HEADPHONES)                 # and out again
         sound.plug(SPEAKER, 100, 100)
         loudness = sound.loudness()
@@ -390,6 +468,201 @@ class SpeakersComeBackTests(FollowerTestCase):
         self.assertIn(verbs[-1:], (["start"], ["restart"]))
 
 
+class HeadphonesTests(FollowerTestCase):
+    """While headphones play in the speakers' place, the sound is theirs."""
+
+    def test_headphones_with_an_output_of_their_own_take_the_sound(self):
+        sound = self.sound(filter=100, speaker=60)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertEqual(sound.default, FILTER)
+
+        sound.unplug(SPEAKER)                    # headphones in
+        sound.plug(HEADPHONES, 20, 20)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertEqual(sound.default, HEADPHONES)
+
+        sound.unplug(HEADPHONES)                 # and out: the sound server falls back by itself
+        sound.plug(SPEAKER, 60, 60)
+        self.assertEqual(sound.default, FILTER)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertEqual(sound.default, FILTER)
+        self.assertFalse(helper.STEPPED_ASIDE.exists())
+        self.assert_volume(sound, SPEAKER, 60, 60)
+
+    def test_headphones_on_the_speakers_own_output_take_the_sound_and_give_it_back(self):
+        sound = self.sound(filter=100, speaker=60)
+        self.assertTrue(self.tracker.follow_volume())
+
+        sound.port(SPEAKER, HEADPHONE_PORT)      # headphones in
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertEqual(sound.default, SPEAKER, "the headphones still get the speakers' correction")
+
+        sound.port(SPEAKER, SPEAKER_PORT)        # and out
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertEqual(sound.default, FILTER)
+        self.assertFalse(helper.STEPPED_ASIDE.exists())
+
+    def test_the_calibration_is_chosen_again_before_the_sound_server_has_gone_back(self):
+        # The port was switched by hand with nothing in the jack, so the sound
+        # server never played there and still has the calibration as default.
+        sound = self.sound(filter=100, speaker=60)
+        sound.unavailable.add(SPEAKER)
+        sound.port(SPEAKER, HEADPHONE_PORT)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertEqual(sound.chosen[0], SPEAKER)
+        self.assertEqual(sound.default, FILTER)
+
+        answer, asked = sound.run, []
+
+        def still_the_calibration(args, **options):
+            if args[:2] == ["pactl", "get-default-sink"] and not asked:
+                asked.append(True)
+                return subprocess.CompletedProcess(args, 0, FILTER + "\n", "")
+            return answer(args, **options)
+
+        self.patch("run", still_the_calibration)
+        sound.port(SPEAKER, SPEAKER_PORT)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertEqual(sound.default, FILTER, "the plain speakers were left as the default")
+        self.assertFalse(helper.STEPPED_ASIDE.exists())
+
+    def test_it_is_handed_over_while_the_calibration_is_switched_off_too(self):
+        self.patch("compare_state", lambda: {"bypass": True})
+        sound = self.sound(filter=100, speaker=60)
+        sound.port(SPEAKER, HEADPHONE_PORT)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertEqual(sound.default, SPEAKER)
+
+    def test_an_output_chosen_while_the_headphones_were_in_is_kept(self):
+        sound = self.sound(filter=100, speaker=60, bluetooth=30)
+        sound.port(SPEAKER, HEADPHONE_PORT)
+        self.assertTrue(self.tracker.follow_volume())
+        helper.run(["pactl", "set-default-sink", BLUETOOTH])
+        sound.port(SPEAKER, SPEAKER_PORT)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertEqual(sound.default, BLUETOOTH)
+        self.assertFalse(helper.STEPPED_ASIDE.exists())
+
+    def test_switching_the_plugin_off_leaves_nothing_to_take_back_later(self):
+        sound = self.sound(filter=100, speaker=60)
+        sound.port(SPEAKER, HEADPHONE_PORT)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertTrue(helper.STEPPED_ASIDE.exists())
+        helper.forget_loudness_tracker()
+        self.assertFalse(helper.STEPPED_ASIDE.exists())
+
+    def test_plain_speakers_chosen_by_the_user_are_not_taken_back(self):
+        # Nothing was handed over here, so there is nothing to take back.
+        sound = self.sound(filter=100, speaker=60, default=SPEAKER)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertEqual(sound.default, SPEAKER)
+
+    def test_a_stream_pinned_to_the_calibration_is_let_go(self):
+        sound = self.sound(filter=100, speaker=60)
+        sound.streams = [(41, FILTER), (42, SPEAKER)]
+        sound.port(SPEAKER, HEADPHONE_PORT)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertEqual(sound.moved, [("41", "@DEFAULT_SINK@")])
+
+    def test_the_sound_is_handed_over_before_a_burst_of_changes_is_waited_out(self):
+        sound = self.sound(filter=100, speaker=60)
+        self.assertTrue(self.tracker.follow_volume())
+        read_end, write_end = os.pipe()
+        hang_up = threading.Timer(2.0, os.close, [write_end])
+        found = []
+
+        def subscribe(*args, **options):
+            sound.port(SPEAKER, HEADPHONE_PORT)
+            os.write(write_end, b"Event 'change' on sink #2\n")
+            hang_up.start()
+            return mock.Mock(stdout=os.fdopen(read_end, "rb", buffering=0))
+
+        def after_the_burst():
+            found.append(sound.default)
+            self.tracker.stop()
+            return True
+
+        self.tracker.follow_volume = after_the_burst
+        with mock.patch.object(tracker_module.subprocess, "Popen", subscribe):
+            self.tracker.watch()
+        hang_up.cancel()
+        os.close(write_end)
+        self.assertEqual(found, [SPEAKER], "the headphones got the speakers' correction for a whole burst")
+
+    def test_the_contour_keeps_what_the_speakers_left_it_at(self):
+        sound = self.sound(filter=100, speaker=60)
+        self.assertTrue(self.tracker.follow_volume())
+        written = len(self.written)
+        self.assertTrue(written)
+        sound.port(SPEAKER, HEADPHONE_PORT)
+        sound.volumes[SPEAKER] = [percent(15)] * 2       # the headphones' own volume
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertEqual(len(self.written), written, "the headphones' volume was written into the speakers' contour")
+        sound.port(SPEAKER, SPEAKER_PORT)
+        sound.volumes[SPEAKER] = [percent(60)] * 2
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertEqual(len(self.written), written)
+
+    def test_a_volume_left_on_the_filter_waits_for_the_speakers(self):
+        sound = self.sound(filter=100, speaker=60)
+        self.assertTrue(self.tracker.follow_volume())
+        sound.port(SPEAKER, HEADPHONE_PORT)
+        sound.volumes[FILTER] = [percent(50)] * 2
+        sound.muted.add(FILTER)
+        self.assertTrue(self.tracker.follow_volume())
+        self.later()
+        self.assertTrue(self.tracker.follow_volume())
+        self.assert_volume(sound, FILTER, 50, 50)
+        self.assert_volume(sound, SPEAKER, 60, 60)
+
+        sound.port(SPEAKER, SPEAKER_PORT)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assert_volume(sound, FILTER, 100, 100)
+        self.assert_volume(sound, SPEAKER, 30, 30)
+        self.assertEqual(sound.muted, {SPEAKER})
+
+
+class SliderTests(FollowerTestCase):
+    """Turned down in a mixer, with the speakers there to hear it."""
+
+    def test_a_slider_being_dragged_is_handed_on_once_when_it_rests(self):
+        sound = self.sound(filter=100, speaker=80)
+        self.assertTrue(self.tracker.follow_volume())
+        for volume in (90, 70, 50):
+            sound.volumes[FILTER] = [percent(volume)] * 2
+            self.later(0.3)
+            self.assertTrue(self.tracker.follow_volume())
+            self.assert_volume(sound, SPEAKER, 80, 80)
+        self.assertIsNotNone(self.tracker.look_again, "nothing would wake the follower when the slider rests")
+        self.later(tracker_module.STEADY_SECONDS)
+        loudness = sound.loudness()
+        self.assertTrue(self.tracker.follow_volume())
+        self.assert_volume(sound, FILTER, 100, 100)
+        self.assert_volume(sound, SPEAKER, 40, 40)
+        self.assert_never_louder_than(sound, loudness)
+
+    def test_the_follower_wakes_by_itself_when_the_slider_rests(self):
+        sound = self.sound(filter=100, speaker=80)
+        self.tracker.clock = tracker_module.time.monotonic
+        self.assertTrue(self.tracker.follow_volume())
+        read_end, write_end = os.pipe()
+        hang_up = threading.Timer(1.5, os.close, [write_end])
+
+        def subscribe(*args, **options):
+            sound.volumes[FILTER] = [percent(50)] * 2
+            os.write(write_end, b"Event 'change' on sink #1\n")
+            hang_up.start()
+            return mock.Mock(stdout=os.fdopen(read_end, "rb", buffering=0))
+
+        with mock.patch.object(tracker_module.subprocess, "Popen", subscribe), \
+                mock.patch.object(tracker_module, "STEADY_SECONDS", 0.2), \
+                mock.patch.object(tracker_module, "SUBSCRIBE_SECONDS", 30.0):
+            self.tracker.watch()
+        hang_up.join()
+        self.assert_volume(sound, FILTER, 100, 100)
+        self.assert_volume(sound, SPEAKER, 40, 40)
+
+
 class LeftAloneTests(FollowerTestCase):
     """What putting the volume right must not touch.  These pass without it, too."""
 
@@ -406,13 +679,40 @@ class LeftAloneTests(FollowerTestCase):
                 self.assert_volume(sound, FILTER, 10, 10)
                 self.assert_volume(sound, SPEAKER, 100, 100)
 
-    def test_a_mute_is_the_users_own(self):
-        for name in (FILTER, SPEAKER):
-            with self.subTest(name):
-                sound = self.sound(filter=10, speaker=100)
-                sound.muted.add(name)
+    def test_a_mute_of_the_speakers_is_the_users_own(self):
+        sound = self.sound(filter=10, speaker=100)
+        sound.muted.add(SPEAKER)
+        self.tracker.follow_volume()
+        self.assertEqual(sound.muted, {SPEAKER})
+
+    def test_nothing_is_unmuted_that_can_be_heard(self):
+        sound = self.sound(filter=100, speaker=100)
+        sound.muted.add(FILTER)
+        self.tracker.follow_volume()
+        self.assertEqual(sound.muted, {SPEAKER})
+        self.assertEqual(max(sound.heard), 0)
+
+    def test_sound_that_plays_elsewhere_stays_there(self):
+        for default, extra in ((BLUETOOTH, dict(bluetooth=30)), (MONITOR, dict(monitor=30))):
+            with self.subTest(default):
+                sound = self.sound(filter=100, headphones=20, default=default, **extra)
                 self.tracker.follow_volume()
-                self.assertEqual(sound.muted, {name})
+                self.assertEqual(sound.default, default)
+                self.assertFalse(helper.STEPPED_ASIDE.exists())
+
+    def test_only_headphones_of_the_speakers_own_card_take_the_sound(self):
+        for name, extra in (("a monitor", dict(monitor=30)), ("a Bluetooth speaker", dict(bluetooth=30)),
+                            ("headphones on another card", dict(other_card=30))):
+            with self.subTest(name):
+                sound = self.sound(filter=100, **extra)
+                self.tracker.follow_volume()
+                self.assertEqual(sound.default, FILTER)
+
+    def test_a_headphone_output_with_nothing_plugged_in_is_not_chosen(self):
+        sound = self.sound(filter=100, headphones=20)
+        sound.unavailable.add(HEADPHONES)
+        self.tracker.follow_volume()
+        self.assertEqual(sound.default, FILTER)
 
 
 class PanelSourceTests(unittest.TestCase):
@@ -444,24 +744,18 @@ class PanelSourceTests(unittest.TestCase):
             blocks.append(properties)
         return blocks
 
-    def test_the_warning_is_shown_as_plain_text(self):
-        shown = [self.blocks_around(number)[0] for number, line in enumerate(self.lines)
-                 if "service.status.outputWarning" in line]
-        self.assertTrue(any("outputWarning" in block.get("text", "")
-                            and block.get("textFormat", "").strip() == "Text.PlainText" for block in shown),
-                        "no text in the panel says what outputWarning says")
-
-    def test_the_way_back_is_offered_while_the_silent_output_is_the_default(self):
-        # The button there is hides as soon as the calibrated output is the
-        # default, which is when nothing is heard.
-        offers = []
-        for number, line in enumerate(self.lines):
-            if "service.useCalibratedOutput()" in line:
-                offers.append(" && ".join(block["visible"] for block in self.blocks_around(number)
-                                          if "visible" in block))
+    def test_no_way_back_is_offered_while_headphones_play(self):
+        # It would be refused: there are no speakers to go back to.
+        offers = [" && ".join(block["visible"] for block in self.blocks_around(number) if "visible" in block)
+                  for number, line in enumerate(self.lines) if "service.useCalibratedOutput()" in line]
         self.assertTrue(offers)
-        self.assertTrue(any("outputWarning" in shown and "!service.status.enabled" not in shown
-                            for shown in offers), offers)
+        for shown in offers:
+            self.assertIn("service.status.speakersAway !== true", shown)
+
+    def test_the_panel_has_no_sentence_about_volumes(self):
+        text = "\n".join(self.lines)
+        self.assertNotIn("outputWarning", text)
+        self.assertNotIn("outputFixable", text)
 
 
 if __name__ == "__main__":
