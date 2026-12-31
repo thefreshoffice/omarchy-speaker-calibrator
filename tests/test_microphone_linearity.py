@@ -293,6 +293,31 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(self.mixer.state["Speaker Playback DRC switch"], "on")
         self.assertFalse(speaker_calibrate.MIC_PROCESSING_STATE.exists())
 
+    def test_a_switch_the_record_could_not_put_back_is_not_turned_off(self):
+        # Seventeen values: one more than the record gives back.
+        self.mixer.state["Microphone Capture DRC switch"] = ",".join(["on"] * 17)
+        with self.assertRaisesRegex(ValueError, "still active"):
+            with speaker_calibrate.microphone_processing_bypassed("alsa_input.pci-dmic"):
+                self.fail("measured with a switch that could not be put back")
+        self.assertEqual(self.mixer.writes, [])
+        self.assertFalse(speaker_calibrate.MIC_PROCESSING_STATE.exists())
+
+    def test_a_record_too_large_to_read_back_is_not_written(self):
+        with mock.patch.object(speaker_calibrate, "MIC_PROCESSING_RECORD_BYTES", 64):
+            with self.assertRaisesRegex(ValueError, "still active"):
+                with speaker_calibrate.microphone_processing_bypassed("alsa_input.pci-dmic"):
+                    self.fail("measured with switches that could not be put back")
+        self.assertEqual(self.mixer.writes, [])
+        self.assertFalse(speaker_calibrate.MIC_PROCESSING_STATE.exists())
+
+    def test_what_is_turned_off_is_what_the_record_gives_back(self):
+        with speaker_calibrate.microphone_processing_bypassed("alsa_input.pci-dmic"):
+            record = json.loads(speaker_calibrate.MIC_PROCESSING_STATE.read_text())
+            self.assertLessEqual(speaker_calibrate.MIC_PROCESSING_STATE.stat().st_size,
+                                 speaker_calibrate.MIC_PROCESSING_RECORD_BYTES)
+            for item in record["switches"]:
+                self.assertTrue(speaker_calibrate.restorable_switch(item["card"], item["name"], item["values"]))
+
     def test_a_failing_measurement_still_puts_it_back(self):
         with self.assertRaises(RuntimeError):
             with speaker_calibrate.microphone_processing_bypassed("alsa_input.pci-dmic"):

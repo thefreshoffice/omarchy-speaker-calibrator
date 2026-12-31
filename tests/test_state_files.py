@@ -7,8 +7,10 @@ it counts as none; it must not end a command, and never the tracker, which
 systemd would start again without end.
 """
 
+import fcntl
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -75,7 +77,9 @@ class DeepNestingTests(StateTestCase):
 
 class PositionSessionTests(StateTestCase):
     GOOD = {"token": "ab" * 16, "settings": ["sink", "mic", 0, "balanced", None, "protected", "normal", "off"],
-            "measurements": [{"microphone_calibration": None, "quality": {"accepted": True}}]}
+            "measurements": [{"microphone_calibration": None, "quality": {"accepted": True},
+                              "frequency_hz": [100.0, 200.0], "channels": [{}, {}], "level_dbfs": [-20.0, -21.0],
+                              "validation_curves": [{}]}]}
 
     def stored(self, **changes):
         self.write("positions.json", json.dumps(dict(self.GOOD, **changes)))
@@ -95,7 +99,15 @@ class PositionSessionTests(StateTestCase):
                 ("more than a session holds", {"measurements": [measured] * 3}),
                 ("a measurement that is not one", {"measurements": ["center"]}),
                 ("a measurement without its microphone", {"measurements": [{"quality": {}}]}),
-                ("a measurement without its verdict", {"measurements": [{"microphone_calibration": None}]})):
+                ("a measurement without its verdict", {"measurements": [{"microphone_calibration": None}]}),
+                ("a measurement that did not pass", {"measurements": [dict(measured, quality={"accepted": False})]}),
+                ("a verdict and nothing measured", {"measurements": [
+                    {"microphone_calibration": None, "quality": {"accepted": True}}]}),
+                *((f"a measurement without {key}", {"measurements": [
+                    {name: value for name, value in measured.items() if name != key}]})
+                  for key in ("frequency_hz", "channels", "level_dbfs", "validation_curves")),
+                ("curves that are not a list", {"measurements": [dict(measured, channels="left")]}),
+                ("no curves", {"measurements": [dict(measured, validation_curves=[])]})):
             with self.subTest(name):
                 self.assertIsNone(self.stored(**changes))
         self.write("positions.json", "[]")
@@ -105,6 +117,57 @@ class PositionSessionTests(StateTestCase):
         self.stored(settings=None)
         with self.assertRaisesRegex(SystemExit, "session has ended"):
             helper.position_session(self.GOOD["token"])
+
+
+class OwedVolumesTests(StateTestCase):
+    """The record of volumes still to give back, when its lock cannot be had."""
+
+    RECORD = {"sinks": {"alsa_output.pci-test.analog-stereo": {"values": [30000, 30000], "since": 1.0}}, "sources": {}}
+
+    def patch(self, name, value):
+        patcher = mock.patch.object(helper, name, value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def setUp(self):
+        super().setUp()
+        self.patch("OWED_VOLUME_STATE", self.data / "owed-volumes.json")
+        self.patch("OWED_LOCK_SECONDS", 0.05)
+        helper.OWED_VOLUME_STATE.write_text(json.dumps(self.RECORD))
+        # Somebody else holds the record for longer than it is waited for.
+        self.holder = os.open(self.data, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, self.holder)
+        fcntl.flock(self.holder, fcntl.LOCK_EX)
+
+    def test_an_older_view_is_not_written_back_without_the_lock(self):
+        gone = {"index": 1, "name": "alsa_output.pci-test.analog-stereo", "base_volume": {"value": 65536},
+                "volume": {"front-left": {"value": 20000}, "front-right": {"value": 20000}}}
+        self.patch("pactl_json", lambda kind: [gone] if kind == "sinks" else [])
+        self.patch("run", lambda args, **options: self.fail(f"the sound server was asked: {args}"))
+        # Meanwhile a measurement that just ended wrote down one more.
+        newer = json.loads(json.dumps(self.RECORD))
+        newer["sources"]["alsa_input.usb-test.mono"] = {"values": [40000], "since": 2.0, "left": [65536]}
+        seen = helper.owed_volumes
+
+        def measured_meanwhile():
+            found = seen()
+            helper.OWED_VOLUME_STATE.write_text(json.dumps(newer))
+            return found
+
+        self.patch("owed_volumes", measured_meanwhile)
+        helper.restore_owed_volumes()
+        self.assertEqual(json.loads(helper.OWED_VOLUME_STATE.read_text()), newer)
+
+    def test_a_level_newly_owed_is_written_down_all_the_same(self):
+        helper.owe_volume("sources", "alsa_input.usb-test.mono", [40000], left=[65536])
+        self.assertIn("alsa_input.usb-test.mono", json.loads(helper.OWED_VOLUME_STATE.read_text())["sources"])
+
+    def test_the_lock_says_whether_it_is_held(self):
+        with helper.owed_volumes_locked() as held:
+            self.assertIs(held, False)
+        fcntl.flock(self.holder, fcntl.LOCK_UN)
+        with helper.owed_volumes_locked() as held:
+            self.assertIs(held, True)
 
 
 class BassFiguresTests(unittest.TestCase):
@@ -138,6 +201,9 @@ class BassFiguresTests(unittest.TestCase):
                 ("a shelf of another shape", {"bass_shelf__itself": [4.0]}),
                 ("a lift that is text", {"bass_shelf__gain_db": "much"}),
                 ("a lift without end", {"bass_shelf__gain_db": float("inf")}),
+                ("a lift of hundreds of digits", {"bass_shelf__gain_db": 10 ** 400}),
+                ("a start of hundreds of digits", {"bass_protection__taper_start_db": -(10 ** 400)}),
+                ("a floor of hundreds of digits", {"bass_protection__taper_floor": 10 ** 400}),
                 ("no lift", {"bass_shelf__gain_db": 0.0})):
             with self.subTest(name):
                 self.assertEqual(self.controls(**changes), {})

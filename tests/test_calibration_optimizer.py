@@ -2651,8 +2651,10 @@ class RecorderCleanupTests(unittest.TestCase):
         recorder = FakeRecorder()
         with mock.patch.object(speaker_calibrate.subprocess, "Popen", return_value=recorder) as popen, \
                 mock.patch.object(speaker_calibrate, "run", side_effect=subprocess.CalledProcessError(1, "pw-play")), \
+                mock.patch.object(speaker_calibrate, "pactl_json", return_value=[{"name": "alsa_output.synthetic"}]), \
                 mock.patch.object(speaker_calibrate.time, "sleep"):
-            with self.assertRaises(subprocess.CalledProcessError):
+            # In words: it is what the panel shows.
+            with self.assertRaisesRegex(ValueError, "did not play to the end on the speaker output"):
                 speaker_calibrate.record_while_playing(
                     "alsa_output.synthetic", "mic", 1, Path("/tmp/p.wav"), Path("/tmp/r.wav"), 0, 0)
         self.assertEqual(recorder.signals, [speaker_calibrate.signal.SIGINT])

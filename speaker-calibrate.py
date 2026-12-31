@@ -534,8 +534,30 @@ def keep_tracker_current():
         ensure_loudness_unit()
         # Waited for, so that the status that follows finds it running.
         run(["systemctl", "--user", "restart" if running else "start", LOUDNESS_SERVICE], check=False)
+        if running:
+            keep_plain_sound()
         return True
     except (subprocess.CalledProcessError, OSError, ValueError):
+        return False
+
+
+def keep_plain_sound():
+    """Write the plain sound's controls again while the calibration is switched off; True when written.
+
+    A tracker of 1.3.0 or before writes the calibration's own gain as it
+    stops, also over the plain sound, which then plays louder by what the
+    correction takes away.  This version's tracker leaves the plain sound
+    alone, so nothing would put that right: after an older one was stopped,
+    the level the plain sound was matched to is written again.
+    """
+    try:
+        with state_lock(COMMAND_LOCK_WAIT_SECONDS):
+            profile = playing_profile()
+            if profile is None or not compare_state()["bypass"]:
+                return False
+            return apply_controls_live(transparent_controls(level_match_db=bypass_level_match(profile)))
+    except (SystemExit, subprocess.CalledProcessError, OSError, ValueError):
+        # SystemExit: a measurement holds the state, and puts back what it found.
         return False
 
 
@@ -554,7 +576,8 @@ def dynamic_bass_controls(fit, volume_db):
         lift = float(shelf.get("gain_db", 0))
         start = float(protection.get("taper_start_db", -3.0))
         floor = float(protection.get("taper_floor", 0.0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: a whole number of hundreds of digits.
         return {}
     # A figure that is not a number fails every one of these comparisons.
     if not (0.0 < lift < math.inf and -9.0 <= start <= -1.0 and 0.0 <= floor <= 1.0):
@@ -1561,15 +1584,31 @@ def hand_on_volume(speaker, ours, theirs):
     # A filter turned above 100% goes back to it; that boost is not passed on.
     shares = [min(value, BASE_VOLUME) for value in ours]
     if len(shares) != len(theirs):
-        shares = [max(shares)] * len(theirs)
+        loudest = max(shares)
+        if loudest and not volume_near(shares, loudest, 0.1):
+            # A balance has no place on speakers with other channels.  It
+            # stays where it was set: at full, the quiet side would be heard.
+            return True
+        shares = [loudest] * len(theirs)
     lowered = [round(share * value / BASE_VOLUME) for share, value in zip(shares, theirs)]
     if not set_sink_volume(speaker, lowered):
         return False
     if not set_sink_volume(VIRTUAL_SINK, [BASE_VOLUME] * len(ours)):
         # Left lowered, the next try would take the same attenuation off twice.
-        set_sink_volume(speaker, theirs)
+        # Only where the filter is still down, though: one that did go up, with
+        # just the answer lost on the way, would leave the speakers at full.
+        if not filter_at_full():
+            set_sink_volume(speaker, theirs)
         return False
     return True
+
+
+def filter_at_full():
+    """Whether the calibrated output stands at 100% now; False when that cannot be read."""
+    try:
+        return volume_near(sink_volume_values(pactl_json("sinks"), VIRTUAL_SINK), BASE_VOLUME, 0.1)
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        return False
 
 
 def settle_filter_volume(sinks=None, *, mute=True):
@@ -1643,14 +1682,22 @@ def take_back(sinks):
     disappears again the sound server falls back to the calibration by
     itself.  Where it is the speakers' own output, the sound server may not
     have gone back to it yet when this looks, so the calibration is chosen
-    again whichever of the two is the default.
+    again whichever of the two is the default.  False when the sound server
+    did not say what the default is, or did not take the calibration: the
+    note is kept then, and it is tried again.
     """
     sent = stepped_aside_to()
     if sent is None:
-        return
-    if any(item.get("name") == sent for item in sinks) and default_sink() in (sent, VIRTUAL_SINK):
-        run(["pactl", "set-default-sink", VIRTUAL_SINK], check=False)
+        return True
+    if any(item.get("name") == sent for item in sinks):
+        default = default_sink()
+        if not default:
+            return False
+        if default in (sent, VIRTUAL_SINK) and run(
+                ["pactl", "set-default-sink", VIRTUAL_SINK], check=False).returncode != 0:
+            return False
     forget_stepped_aside()
+    return True
 
 
 def step_aside(sinks=None):
@@ -1673,8 +1720,7 @@ def step_aside(sinks=None):
         if not any(item.get("name") == VIRTUAL_SINK for item in sinks):
             return True
         if not speakers_away(sinks, speaker):
-            take_back(sinks)
-            return True
+            return take_back(sinks)
         headphones = headphones_instead(sinks, speaker)
         if headphones is None or default_sink() != VIRTUAL_SINK:
             return True
@@ -2205,11 +2251,17 @@ def restart_tuning():
     running = calibration_sink_present()
     streams = streams_on(VIRTUAL_SINK) if running else []
     default = default_sink() if running else ""
+    kept = filter_volume_to_keep() if running else None
     run(["systemctl", "--user", "daemon-reload"])
     run(["systemctl", "--user", "enable", "--now", SERVICE])
     run(["systemctl", "--user", "restart", SERVICE])
     if not wait_for_sink(VIRTUAL_SINK, 30):
         raise SystemExit("The tuning sink did not appear; inspect the user service status.")
+    if kept:
+        values, muted = kept
+        set_sink_volume(VIRTUAL_SINK, values)
+        if muted:
+            set_sink_mute(VIRTUAL_SINK, True)
     # A filter written by an older version was given back the volume and mute
     # the sound server remembered for it.
     settle_filter_volume()
@@ -2220,6 +2272,27 @@ def restart_tuning():
         run(["pactl", "move-sink-input", str(index), VIRTUAL_SINK], check=False)
     if default == VIRTUAL_SINK:
         run(["pactl", "set-default-sink", VIRTUAL_SINK], check=False)
+
+
+def filter_volume_to_keep():
+    """Before the filter restarts: what it is turned down by, which the new one would not have.
+
+    The new filter starts at 100%, unmuted.  One that was turned down or muted
+    and had not been handed to the speakers yet would come back at full.  So
+    it is handed on first, the speakers being lowered before the filter goes.
+    What cannot be handed on, the speakers being away, is returned for the new
+    filter as (volumes, muted); None when there is nothing to keep.
+    """
+    settle_filter_volume()
+    try:
+        sinks = pactl_json("sinks")
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        return None
+    ours = sink_volume_values(sinks, VIRTUAL_SINK)
+    muted = any(item.get("name") == VIRTUAL_SINK and item.get("mute") is True for item in sinks)
+    if ours is None or (volume_near(ours, BASE_VOLUME, 0.1) and not muted):
+        return None
+    return [min(value, BASE_VOLUME) for value in ours], muted
 
 
 def require_limiter():
@@ -2801,6 +2874,17 @@ def die_with_parent():
 # records at the level it asks for, whatever is remembered.
 PLAIN_STREAM = ("-P", "{ state.restore-props = false }")
 PLAIN_MONITOR_STREAM = ("-P", "{ stream.capture.sink = true state.restore-props = false }")
+# What is played goes to the output it is aimed at, or nowhere.  Left to the
+# session manager, a sweep aimed at the default output follows the default
+# when that changes, to headphones that connect meanwhile, and one whose
+# output is not there, or goes away while it plays, is sent to the default:
+# where plugging in headphones takes the speaker output away, into them.
+# All three are needed.  dont-fallback alone ends every sweep aimed at the
+# default output: the session manager notes that such a stream follows the
+# default, and then no longer finds the output the stream names.  dont-move
+# has that note ignored, dont-reconnect keeps it from being written.
+PINNED_STREAM = ("-P", "{ state.restore-props = false node.dont-fallback = true"
+                       " node.dont-move = true node.dont-reconnect = true }")
 
 
 def stop_recorder(recorder):
@@ -2818,15 +2902,28 @@ def stop_recorder(recorder):
 PLAY_MARGIN_SECONDS = 20.0
 
 
+# Nothing this helper plays lasts longer; a header can claim any length.
+PROGRAM_SECONDS_LIMIT = 600.0
+
+
 def program_seconds(program):
-    """How long a recording lasts, or a generous guess when it cannot be read."""
+    """How long a recording lasts, or a generous guess when it cannot be read.
+
+    Asked of a plain file only, opened without waiting: by now the microphone
+    is recording, and a pipe put in the file's place would hold that forever.
+    """
     import wave
 
     try:
-        with contextlib.closing(wave.open(str(program), "rb")) as audio:
-            return audio.getnframes() / float(audio.getframerate())
+        descriptor = os.open(program, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(descriptor, "rb") as raw:
+            if not stat.S_ISREG(os.fstat(raw.fileno()).st_mode):
+                return 120.0
+            with contextlib.closing(wave.open(raw)) as audio:
+                seconds = audio.getnframes() / float(audio.getframerate())
     except (OSError, EOFError, ValueError, ZeroDivisionError, wave.Error):
         return 120.0
+    return min(max(seconds, 0.0), PROGRAM_SECONDS_LIMIT)
 
 
 def record_while_playing(
@@ -2852,11 +2949,19 @@ def record_while_playing(
             sinks = pactl_json("sinks")
         except (subprocess.CalledProcessError, ValueError, OSError):
             sinks = []
-        for sink in sinks:
-            if sink.get("name") == (level_sink or sink_name):
-                refuse_headphone_port(sink)
-        run(["pw-play", *PLAIN_STREAM, f"--target={sink_name}", str(program)],
-            timeout=program_seconds(program) + PLAY_MARGIN_SECONDS)
+        heard = next((sink for sink in sinks if sink.get("name") == (level_sink or sink_name)), None)
+        if heard is None:
+            # Gone, or the sound server did not answer: played now, the sound
+            # goes wherever the sound server sends it, which may be headphones.
+            raise ValueError("The speaker output could not be checked right before playing. "
+                             "Check that the speakers are selected and measure again.")
+        refuse_headphone_port(heard)
+        try:
+            run(["pw-play", *PINNED_STREAM, f"--target={sink_name}", str(program)],
+                timeout=program_seconds(program) + PLAY_MARGIN_SECONDS)
+        except subprocess.CalledProcessError as error:
+            raise ValueError("The sweep did not play to the end on the speaker output. "
+                             "Check that the speakers are selected and measure again.") from error
         time.sleep(tail_seconds)
     finally:
         stop_recorder(recorder)
@@ -2899,6 +3004,20 @@ MIC_PROCESSING_RECORD_BYTES = 16384
 # it, such as the number of a different control.
 MIXER_NAME = re.compile(r"[^'\x00-\x1f\x7f]{1,64}")
 MIXER_CARD = re.compile(r"[0-9]{1,3}")
+MIXER_VALUES = re.compile(r"(?:on|off)(?:,(?:on|off)){0,15}")
+
+
+def restorable_switch(card, name, values):
+    """Whether this is a switch as the record of switches to put back may hold it.
+
+    Asked before one is turned off as well as when the record is read: a
+    switch that the record could not give back stays as it is.
+    """
+    return (isinstance(name, str) and bool(MIXER_NAME.fullmatch(name))
+            and bool(MIC_PROCESSING_PATTERN.search(name)) and not MIC_PROCESSING_NOT_CAPTURE.search(name)
+            and name.lower().endswith("switch")
+            and isinstance(values, str) and bool(MIXER_VALUES.fullmatch(values))
+            and bool(MIXER_CARD.fullmatch(str(card))))
 
 
 def source_alsa_card(mic_name):
@@ -3008,11 +3127,7 @@ def restore_microphone_processing(*, own=False):
         name, values = item.get("name"), item.get("values")
         # Held to what this helper writes, the name first: only a name the
         # mixer could have listed is looked at any further, or given to amixer.
-        if (not isinstance(name, str) or not MIXER_NAME.fullmatch(name)
-                or not MIC_PROCESSING_PATTERN.search(name)
-                or MIC_PROCESSING_NOT_CAPTURE.search(name) or not name.lower().endswith("switch")
-                or not isinstance(values, str) or not re.fullmatch(r"(?:on|off)(?:,(?:on|off)){0,15}", values)
-                or not MIXER_CARD.fullmatch(str(item.get("card")))):
+        if not restorable_switch(item.get("card"), name, values):
             continue
         # Card numbers can be reassigned after unplugging a USB microphone.
         if mic and card is None:
@@ -3039,10 +3154,13 @@ def microphone_processing_bypassed(mic_name):
         return
     if MIC_PROCESSING_STATE.exists():
         raise ValueError("A previous microphone still needs its settings restored. Reconnect it and reopen the panel.")
+    record = json.dumps({"pid": os.getpid(), "microphone": mic_name, "switches": switches})
+    if (len(record.encode()) > MIC_PROCESSING_RECORD_BYTES
+            or not all(restorable_switch(item["card"], item["name"], item["values"]) for item in switches)):
+        # Turned off now, the record could not put it back.
+        raise ValueError("Microphone processing is still active. Disable automatic gain or noise suppression and retry.")
     MIC_PROCESSING_STATE.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(MIC_PROCESSING_STATE, json.dumps({
-        "pid": os.getpid(), "microphone": mic_name, "switches": switches,
-    }))
+    write_atomic(MIC_PROCESSING_STATE, record)
     try:
         turned_off = [
             item for item in switches
@@ -3203,24 +3321,26 @@ def owed_volumes_locked():
     its older view over what a measurement, ending at that moment, added.
     Held for the read and the write only, never while the sound server is asked.
     """
-    descriptor = None
+    descriptor, held = None, False
     with contextlib.suppress(OSError):
         secure_directory(DATA)
         descriptor = os.open(DATA, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         # Not waited for without end: whoever keeps it must not stop every
         # start of the helper.  Without it this goes on as it does when the
-        # folder cannot be opened.
+        # folder cannot be opened, and says so: a level newly owed is written
+        # down all the same, an older view of the record is not written back.
         deadline = time.monotonic() + OWED_LOCK_SECONDS
         while True:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.01)
     try:
-        yield
+        yield held
     finally:
         if descriptor is not None:
             os.close(descriptor)
@@ -3256,7 +3376,10 @@ def restore_owed_volumes():
                        check=False, capture=True).returncode != 0:
                     continue                                # not just now: still owed
             settled.append((kind, name, entry["since"]))
-    with owed_volumes_locked():
+    with owed_volumes_locked() as held:
+        if not held:
+            # Still written down, and looked at again by the next status.
+            return
         owed = owed_volumes()
         for kind, name, since in settled:
             if owed.get(kind, {}).get(name, {}).get("since") == since:
@@ -4522,7 +4645,10 @@ def load_position_state():
             or not isinstance(state.get("measurements"), list)
             or not 1 <= len(state["measurements"]) < len(POSITIONS)
             or not all(isinstance(item, dict) and "microphone_calibration" in item
-                       and isinstance(item.get("quality"), dict) for item in state["measurements"])):
+                       and isinstance(item.get("quality"), dict) and item["quality"].get("accepted") is True
+                       and all(isinstance(item.get(key), list) and item[key]
+                               for key in ("frequency_hz", "channels", "level_dbfs", "validation_curves"))
+                       for item in state["measurements"])):
         return None
     return state
 
@@ -4568,7 +4694,12 @@ def measure_position(sink, mic, channel, voicing, mic_cal_file, loudness, bass, 
     if len(captures) < len(POSITIONS):
         write_atomic(path, json.dumps(state))
         return {"session": state["token"], "next_position": POSITIONS[len(captures)]}
-    combined = combine_position_measurements(captures)
+    try:
+        combined = combine_position_measurements(captures)
+    except (KeyError, IndexError, TypeError):
+        # Positions saved earlier that are not what this helper wrote.
+        path.unlink(missing_ok=True)
+        raise SystemExit("The earlier positions could not be read. Start again at the center.") from None
     result = profile_from_measurement(sink, mic, channel, voicing, combined, loudness, bass, channel_trim)
     path.unlink(missing_ok=True)
     return result
@@ -7347,6 +7478,9 @@ def dispatch(args, command):
     elif command == "devices-json":
         print(json.dumps(devices_payload()))
     elif command == "status-json":
+        # The slots of before first: the tracker reads the playing profile as it starts.
+        with contextlib.suppress(OSError, SystemExit):
+            library_entries()
         keep_tracker_current()
         print(json.dumps(status_payload()))
     elif command == "status-cache-json":

@@ -212,7 +212,14 @@ microphone, which cannot tell quiet music from a fan.
 On laptops where the speakers and headphone jack share an output, the plugin
 checks the active port before each probe and sweep playback. If it reports
 headphones, unplug them and start again. Keep them unplugged while measuring,
-as switching ports cannot stop a sweep already playing.
+as switching ports cannot stop a sweep already playing. A calibration sweep is
+played straight to the speakers and stays there: it does not follow another
+output that becomes the default meanwhile, and on laptops that take the
+speaker output away for headphones it stops instead of moving to them. A
+speaker output that cannot be seen right before a sweep ends the measurement.
+A check plays through the calibrated output, which sends its sound on as it
+does with music, so on those laptops headphones plugged in while one plays
+get the rest of that sweep too.
 
 **Every measurement starts from the same point**, a recalibration and a check
 as much as the first run. The speakers go to their hardware's 0 dB, which is
@@ -385,10 +392,14 @@ speakers behind it up and down. If it is turned down or muted anyway, in a
 mixer, or by the volume keys while no output stood behind it, the tracker
 hands that to the speakers: the same loudness, speakers first, and a mute
 stays a mute. A slider that is still being dragged is handed on once, when it
-rests. A restart always brings the calibrated output up at 100%, because the
-sound server is told not to restore a volume or mute for it. A calibration
-installed by an older version gets that the first time the tracker starts, and
-it takes effect at the start after that; nothing is restarted for it.
+rests, and speakers that have just come back get a second to be given their
+own volume first. A balance set on it stays there when the speakers have other
+channels than its two. A restart brings the calibrated output up at 100%,
+unmuted, because the sound server is told not to restore a volume or mute for
+it; what it is turned down by at that moment goes to the speakers first, or
+back onto it while the speakers are away. A calibration installed by an older
+version gets that the first time the tracker starts, and it takes effect at
+the start after that; nothing is restarted for it.
 
 ### Which microphones can measure
 

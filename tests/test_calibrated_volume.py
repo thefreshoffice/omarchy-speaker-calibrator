@@ -103,7 +103,7 @@ class FakeSound:
         item = {"index": index, "name": name, "description": name, "mute": name in self.muted,
                 "base_volume": {"value": FULL}, "properties": {"object.id": str(index)},
                 "volume": {side: {"value": value, "value_percent": f"{value * 100 // FULL}%"}
-                           for side, value in zip(("front-left", "front-right"), values)}}
+                           for side, value in zip(("front-left", "front-right", "rear-left", "rear-right"), values)}}
         if name.startswith("alsa_output."):
             item["properties"]["device.name"] = "alsa_card." + name[len("alsa_output."):].rsplit(".", 1)[0]
         if self.ports.get(name):
@@ -285,6 +285,34 @@ class SettleTests(VolumeTestCase):
             self.assertFalse(helper.settle_filter_volume())
             self.assert_volume(sound, SPEAKER, 100, 100)
 
+    def test_a_filter_that_went_up_without_saying_so_leaves_the_speakers_down(self):
+        # The sound server took the volume and the answer was lost: a command that ran out of time.
+        sound = self.sound(filter=10, speaker=100)
+        loudness = sound.loudness()
+        set_volume = helper.set_sink_volume
+        self.patch("set_sink_volume", lambda name, values: set_volume(name, values) and name != FILTER)
+        self.assertFalse(helper.settle_filter_volume())
+        self.assert_volume(sound, FILTER, 100, 100)
+        self.assert_volume(sound, SPEAKER, 10, 10)
+        self.assertTrue(helper.settle_filter_volume())          # nothing is left to hand on
+        self.assert_volume(sound, SPEAKER, 10, 10)
+        self.assert_never_louder_than(sound, loudness)
+
+    def test_one_volume_for_all_goes_to_speakers_with_other_channels(self):
+        sound = self.sound(filter=25, speaker=(80, 80, 80, 80))
+        self.assertTrue(helper.settle_filter_volume())
+        self.assert_volume(sound, FILTER, 100, 100)
+        self.assert_volume(sound, SPEAKER, 20, 20, 20, 20)
+
+    def test_a_balance_stays_on_the_filter_when_the_speakers_have_other_channels(self):
+        # At full, the side that was turned off would be heard.
+        for balance in ((0, 100), (30, 60)):
+            with self.subTest(balance=balance):
+                sound = self.sound(filter=balance, speaker=(80, 80, 80, 80))
+                self.assertTrue(helper.settle_filter_volume())
+                self.assert_volume(sound, FILTER, *balance)
+                self.assert_volume(sound, SPEAKER, 80, 80, 80, 80)
+
     def test_a_boost_on_the_filter_is_not_passed_on(self):
         sound = self.sound(filter=150, speaker=80)
         self.assertTrue(helper.settle_filter_volume())
@@ -363,6 +391,46 @@ class RestartTests(VolumeTestCase):
         self.assertFalse(helper.refresh_filter_file())
         self.assertFalse(helper.FRAGMENT.exists())
 
+    def restarting(self, sound):
+        """As the real one: the filter that comes back knows nothing of the volume and mute of the one before."""
+        answer = sound.run
+
+        def run(args, **options):
+            if args[:3] == ["systemctl", "--user", "restart"] and args[-1] == helper.SERVICE:
+                sound.volumes[FILTER] = [FULL, FULL]
+                sound.muted.discard(FILTER)
+                if SPEAKER in sound.volumes:
+                    sound.heard.append(max(sound.loudness()))
+            return answer(args, **options)
+
+        self.patch("run", run)
+        self.patch("calibration_sink_present", lambda: True)
+
+    def test_a_restart_does_not_drop_what_the_filter_was_turned_down_by(self):
+        sound = self.sound(filter=10, speaker=100)
+        self.restarting(sound)
+        loudness = sound.loudness()
+        helper.restart_tuning()
+        self.assert_volume(sound, FILTER, 100, 100)
+        self.assert_volume(sound, SPEAKER, 10, 10)
+        self.assert_never_louder_than(sound, loudness)
+
+    def test_a_restart_does_not_drop_a_mute_of_the_filter(self):
+        sound = self.sound(filter=100, speaker=60)
+        sound.muted.add(FILTER)
+        self.restarting(sound)
+        helper.restart_tuning()
+        self.assertEqual(sound.muted, {SPEAKER})
+        self.assert_never_louder_than(sound, [0, 0])
+
+    def test_with_the_speakers_away_the_new_filter_keeps_it(self):
+        sound = self.sound(filter=10, headphones=20, default=HEADPHONES)
+        sound.muted.add(FILTER)
+        self.restarting(sound)
+        helper.restart_tuning()
+        self.assert_volume(sound, FILTER, 10, 10)
+        self.assertEqual(sound.muted, {FILTER})
+
     def test_starting_the_calibration_moves_the_attenuation_to_the_speakers(self):
         for running, default in ((False, SPEAKER), (True, FILTER)):
             with self.subTest(running=running):
@@ -430,7 +498,31 @@ class SpeakersComeBackTests(FollowerTestCase):
         sound.plug(SPEAKER, 100, 100)
         loudness = sound.loudness()
         self.assertTrue(self.tracker.follow_volume())
+        self.later(tracker_module.STEADY_SECONDS)
+        self.assertTrue(self.tracker.follow_volume())
         self.assert_recovered(sound, loudness)
+
+    def test_speakers_that_get_their_own_volume_a_moment_after_they_are_back(self):
+        # The filter was turned down long ago, so it has stood still for as long as anyone asks.
+        sound = self.sound(filter=20, headphones=20, default=HEADPHONES)
+        self.assertTrue(self.tracker.follow_volume())
+        self.later()
+        self.assertTrue(self.tracker.follow_volume())
+
+        sound.unplug(HEADPHONES)
+        sound.plug(SPEAKER, 100, 100)            # back, and not yet at the volume they had
+        self.assertTrue(self.tracker.follow_volume())
+        self.assert_volume(sound, FILTER, 20, 20)
+        self.assert_volume(sound, SPEAKER, 100, 100)
+        self.assertIsNotNone(self.tracker.look_again, "nothing would wake the follower to hand it on")
+        sound.volumes[SPEAKER] = [percent(60)] * 2      # the sound server gives it back
+        loudness = sound.loudness()
+
+        self.later(tracker_module.STEADY_SECONDS)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assert_volume(sound, FILTER, 100, 100)
+        self.assert_volume(sound, SPEAKER, 12, 12)
+        self.assert_never_louder_than(sound, loudness)
 
     def test_a_filter_already_down_at_login_is_put_right(self):
         # After a reboot nothing here ever saw the speakers go away.
@@ -474,13 +566,16 @@ class SpeakersComeBackTests(FollowerTestCase):
 
     def test_speakers_back_before_the_subscription_is_up_are_noticed(self):
         sound = self.sound(filter=10)
+        self.tracker.clock = time.monotonic      # the waits below are real ones, and short
         self.assertTrue(self.tracker.follow_volume())
-        self.later()
+        # Nothing is left to wake the follower but the look that follows subscribing.
+        self.tracker.look_again = None
         read_end, write_end = os.pipe()
         # Something else happens, but nothing is ever said about the speakers.
         os.write(write_end, b"Event 'new' on client #9\n")
+        closed = []
         # Ends the wait of a follower that never looks again.
-        hang_up = threading.Timer(2.0, os.close, [write_end])
+        hang_up = threading.Timer(2.0, lambda: closed.append(os.close(write_end)))
 
         def subscribe(*args, **options):
             sound.plug(SPEAKER, 100, 100)
@@ -489,15 +584,21 @@ class SpeakersComeBackTests(FollowerTestCase):
 
         follow = self.tracker.follow_volume
 
-        def follow_and_stop():
-            self.tracker.stop()
-            return follow()
+        def follow_until_handed_on():
+            done = follow()
+            if min(sound.volumes[FILTER]) >= FULL - ROUNDING:
+                self.tracker.stop()
+            return done
 
-        self.tracker.follow_volume = follow_and_stop
+        self.tracker.follow_volume = follow_until_handed_on
         with mock.patch.object(tracker_module.subprocess, "Popen", subscribe), \
-                mock.patch.object(tracker_module, "SUBSCRIBE_SECONDS", 0.05):
+                mock.patch.object(tracker_module, "SUBSCRIBE_SECONDS", 0.05), \
+                mock.patch.object(tracker_module, "STEADY_SECONDS", 0.05):
             self.tracker.watch()
+        hang_up.cancel()
         hang_up.join()
+        if not closed:
+            os.close(write_end)
         self.assert_volume(sound, FILTER, 100, 100)
         self.assert_volume(sound, SPEAKER, 10, 10)
 
@@ -563,6 +664,36 @@ class FollowerStartTests(FollowerTestCase):
         helper.PROFILE.unlink()
         self.start_and_stop()
         self.assertEqual(helper.FRAGMENT.read_text(), before)
+
+
+class FilterFileTests(FollowerTestCase):
+    """The follower gives a filter file from an older version what it lacks."""
+
+    def test_a_file_left_alone_while_the_state_was_held_is_looked_at_later(self):
+        # During an update the status that starts the follower may hold the state itself.
+        looked, held = [], [True]
+        self.patch("refresh_filter_file", lambda: looked.append(True))
+
+        @contextlib.contextmanager
+        def lock(wait_seconds=0.0):
+            if held[0]:
+                raise SystemExit("Another change to the calibration is running; try again when it has finished.")
+            yield
+
+        self.patch("state_lock", lock)
+        self.sound(filter=100, speaker=50)
+        self.assertFalse(self.tracker.follow_volume())
+        self.assertEqual(looked, [])
+        held[0] = False
+        for _ in range(3):
+            self.assertTrue(self.tracker.follow_volume())
+        self.assertEqual(looked, [True], "once is enough")
+
+    def test_a_helper_from_before_there_was_such_a_file_to_put_right_is_asked_nothing(self):
+        self.patch("refresh_filter_file", None)
+        self.sound(filter=100, speaker=50)
+        self.assertTrue(self.tracker.follow_volume())
+        self.assertTrue(self.tracker.filter_file_seen)
 
 
 class HeadphonesTests(FollowerTestCase):
@@ -714,9 +845,43 @@ class HeadphonesTests(FollowerTestCase):
 
         sound.port(SPEAKER, SPEAKER_PORT)
         self.assertTrue(self.tracker.follow_volume())
+        self.later(tracker_module.STEADY_SECONDS)
+        self.assertTrue(self.tracker.follow_volume())
         self.assert_volume(sound, FILTER, 100, 100)
         self.assert_volume(sound, SPEAKER, 30, 30)
         self.assertEqual(sound.muted, {SPEAKER})
+
+    def test_the_note_stays_until_the_sound_is_back_on_the_calibration(self):
+        for name, broken in (("the default is not told", "get-default-sink"),
+                             ("the calibration is not taken", "set-default-sink")):
+            with self.subTest(name):
+                sound = self.sound(filter=100, speaker=60)
+                self.tracker = tracker_module.Tracker(helper)
+                self.tracker.clock = lambda: self.now
+                self.assertTrue(self.tracker.follow_volume())
+                sound.port(SPEAKER, HEADPHONE_PORT)      # headphones in
+                self.assertTrue(self.tracker.follow_volume())
+                self.assertEqual(sound.default, SPEAKER)
+                self.assertTrue(helper.STEPPED_ASIDE.exists())
+
+                answer, working = sound.run, []
+
+                def run(args, **options):
+                    if args[:2] == ["pactl", broken] and not working:
+                        # As a command that ran out of time answers.
+                        return subprocess.CompletedProcess(args, helper.TIMED_OUT, "", "")
+                    return answer(args, **options)
+
+                self.patch("run", run)
+                sound.port(SPEAKER, SPEAKER_PORT)        # and out, while the sound server does not answer
+                self.assertFalse(self.tracker.follow_volume(), "nothing would have it tried again")
+                self.assertEqual(sound.default, SPEAKER)
+                self.assertTrue(helper.STEPPED_ASIDE.exists(), "forgotten, the sound stays off the calibration")
+
+                working.append(True)
+                self.assertTrue(self.tracker.follow_volume())
+                self.assertEqual(sound.default, FILTER)
+                self.assertFalse(helper.STEPPED_ASIDE.exists())
 
 
 class SliderTests(FollowerTestCase):
@@ -829,6 +994,12 @@ class UpdateTests(VolumeTestCase):
         self.patch("graph_kind", lambda: "calibrator")
         self.patch("plugin_code_changed_at", lambda: self.changed)
         self.patch("ensure_loudness_unit", lambda: self.asked.append(("unit", helper.LOUDNESS_SERVICE)))
+        # The calibration switched off or not, and what was written of the plain sound.
+        self.bypass, self.plain = False, []
+        self.patch("state_lock", lambda wait_seconds=0.0: contextlib.nullcontext())
+        self.patch("compare_state", lambda: {"bypass": self.bypass})
+        self.patch("bypass_level_match", lambda profile: -8.5)
+        self.patch("apply_controls_live", lambda controls: self.plain.append((list(self.asked), controls)) or True)
 
     def systemctl(self, args, **options):
         self.assertEqual(args[:2], ["systemctl", "--user"], args)
@@ -849,6 +1020,62 @@ class UpdateTests(VolumeTestCase):
         self.assertTrue(helper.keep_tracker_current())
         # Its unit first: an older version's may start the tracker in another way.
         self.assertEqual(self.asked, [("unit", helper.LOUDNESS_SERVICE), ("restart", helper.LOUDNESS_SERVICE)])
+        self.assertEqual(self.plain, [], "the calibration plays: nothing of the plain sound is written")
+
+    def test_the_plain_sound_keeps_its_level_when_an_older_tracker_is_restarted(self):
+        # A tracker of 1.3.0 writes the calibration's gain over it as it stops.
+        self.changed = self.STARTED + 600.0
+        self.bypass = True
+        self.assertTrue(helper.keep_tracker_current())
+        (asked, controls), = self.plain
+        self.assertEqual(asked[-1], ("restart", helper.LOUDNESS_SERVICE), "written before the old tracker had stopped")
+        self.assertEqual(controls, helper.transparent_controls(level_match_db=-8.5))
+        self.assertAlmostEqual(controls["limiter:g_in"], 10 ** (-8.5 / 20), places=5)
+        self.assertEqual(controls["loudcomp:enabled"], 0.0)
+
+    def test_the_plain_sound_is_left_alone_where_no_tracker_was_stopped(self):
+        self.bypass = True
+        self.systemd["ActiveState"] = "inactive"
+        self.assertTrue(helper.keep_tracker_current())
+        self.assertEqual(self.asked[-1], ("start", helper.LOUDNESS_SERVICE))
+        self.assertEqual(self.plain, [])
+        self.asked.clear()
+        self.systemd["ActiveState"] = "active"
+        self.assertFalse(helper.keep_tracker_current())         # current: nothing was restarted
+        self.assertEqual(self.plain, [])
+
+    def test_a_measurement_that_holds_the_state_keeps_the_plain_sound_its_own(self):
+        self.changed = self.STARTED + 600.0
+        self.bypass = True
+
+        @contextlib.contextmanager
+        def held(wait_seconds=0.0):
+            raise SystemExit("Another change to the calibration is running; try again when it has finished.")
+            yield
+
+        self.patch("state_lock", held)
+        self.assertTrue(helper.keep_tracker_current(), "the tracker was started again all the same")
+        self.assertEqual(self.plain, [])
+
+    def test_the_slots_of_before_are_taken_over_before_the_tracker_starts(self):
+        # The tracker reads the playing profile as it starts.
+        for name, slots in (("taken over", None), ("held by another change", SystemExit("busy")),
+                            ("unreadable", helper.LibraryUnreadable("no list")), ("no folder", OSError("gone"))):
+            with self.subTest(name):
+                order = []
+
+                def take_over(slots=slots):
+                    order.append("slots")
+                    if slots is not None:
+                        raise slots
+
+                self.patch("library_entries", take_over)
+                self.patch("keep_tracker_current", lambda: order.append("tracker"))
+                self.patch("status_payload", lambda: order.append("status") or {})
+                with contextlib.redirect_stdout(io.StringIO()) as said:
+                    helper.dispatch(mock.Mock(), "status-json")
+                self.assertEqual(order, ["slots", "tracker", "status"])
+                self.assertEqual(json.loads(said.getvalue()), {})
 
     def test_a_tracker_started_after_the_update_is_left_alone(self):
         for name, changed in (("an hour before", self.STARTED - 3600.0), ("in the same second", self.STARTED + 0.9)):
@@ -983,6 +1210,7 @@ class PanelSourceTests(unittest.TestCase):
         for stream, reader in (("stdout", "_collect(chunk, false)"), ("stderr", "_collectError(chunk)")):
             self.assertRegex(service, rf"{stream}: SplitParser \{{\s*splitMarker: \"\"\s*"
                                       rf"onRead: function \(chunk\) \{{ root\.{re.escape(reader)} \}}")
+
 
 
 if __name__ == "__main__":

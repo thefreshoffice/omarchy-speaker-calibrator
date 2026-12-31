@@ -70,7 +70,9 @@ SUBSCRIBE_SECONDS = 1.0
 # of the last.  A follower that has only just started waits as long: the
 # outputs it finds may still be arriving, and speakers read a moment before
 # the sound server gave them their volume back would get the filter's share
-# of the wrong volume.
+# of the wrong volume.  Speakers that have only just come back wait as long,
+# for the same reason; until then the two volumes still multiply to what was
+# heard before.
 STEADY_SECONDS = 1.0
 # The filter's own volume before the first look at it.
 UNSEEN = object()
@@ -118,8 +120,11 @@ class Tracker:
         # Missing from an older helper and from the tests' stand-ins.
         self.settle = getattr(helper, "settle_filter_volume", None)
         self.step_aside = getattr(helper, "step_aside", None)
-        # Whether the filter's own volume and mute have stood still.
+        # Whether the filter's own volume and mute have stood still, with the
+        # speakers there or away as they are now.
         self.filter_rest = Steady()
+        # Whether the filter's file has been looked at.
+        self.filter_file_seen = False
         # When to look again without a change of any sink to prompt it.
         self.look_again = None
         # Whether the speakers cannot be heard now: gone, or on headphones.
@@ -262,6 +267,7 @@ class Tracker:
 
     def follow_volume(self):
         """Defer changes while a sweep, verification or switch owns the graph."""
+        self.refresh_filter_file()
         if self.helper.compare_state()["bypass"]:
             # The transparent graph owns the limiter gain until reactivation.
             self.applied_db = None
@@ -308,7 +314,8 @@ class Tracker:
         self.away = helper.speakers_away(sinks, helper.listening_sink())
         ours = next((item for item in sinks if item.get("name") == helper.VIRTUAL_SINK), None)
         seen = None if ours is None else (
-            tuple(helper.sink_volume_values(sinks, helper.VIRTUAL_SINK) or ()), ours.get("mute") is True)
+            tuple(helper.sink_volume_values(sinks, helper.VIRTUAL_SINK) or ()), ours.get("mute") is True,
+            self.away)
         now = self.clock()
         wait = self.filter_rest.wait(seen, now)
         if wait > 0:
@@ -332,16 +339,18 @@ class Tracker:
         return self.apply(volume)
 
     def refresh_filter_file(self):
-        """Once, at the start: a filter file from an older version gets what it lacks.
+        """Once: a filter file from an older version gets what it lacks.
 
-        Left for the next start while a measurement holds the state.
+        Left for the next look while a measurement or a switch holds the state.
         """
-        refresh = getattr(self.helper, "refresh_filter_file", None)
-        if refresh is None:
+        if self.filter_file_seen:
             return
+        refresh = getattr(self.helper, "refresh_filter_file", None)
         try:
-            with self.helper.state_lock():
-                refresh()
+            if refresh is not None:
+                with self.helper.state_lock():
+                    refresh()
+            self.filter_file_seen = True
         except SystemExit:
             pass
 

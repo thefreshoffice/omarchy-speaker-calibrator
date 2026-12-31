@@ -78,7 +78,8 @@ class PositionSessionTests(unittest.TestCase):
     def setUp(self):
         h = speaker_calibrate
         self.data = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.reading = {"quality": {"accepted": True}, "microphone_calibration": None}
+        self.reading = {"quality": {"accepted": True}, "microphone_calibration": None, "frequency_hz": [100.0],
+                        "channels": [{}], "level_dbfs": [-20.0], "validation_curves": [{}]}
         self.capture = mock.Mock(side_effect=lambda *a, **k: dict(self.reading))
         self.volume = mock.Mock(return_value=-9)
         self.fit = mock.Mock(return_value={"complete": True})
@@ -117,6 +118,21 @@ class PositionSessionTests(unittest.TestCase):
         self.assertEqual(list(self.data.iterdir()), [])
         with self.assertRaises(SystemExit):
             self.measure("right", token)
+
+    def test_positions_that_cannot_be_combined_end_the_session_in_words(self):
+        token = self.measure("center")["session"]
+        self.measure("left", token)
+        # Saved earlier, and not what combining them reads.
+        for error in (KeyError("response_db"), IndexError("list index out of range"), TypeError("not a list")):
+            self.combine.side_effect = error
+            with self.subTest(type(error).__name__):
+                (self.data / "positions.json").write_text(json.dumps({
+                    "token": token, "measurements": [dict(self.reading)] * 2,
+                    "settings": [SINK["name"], USB_MIC["name"], 0, "neutral", None, "protected", "normal", "off"]}))
+                with self.assertRaisesRegex(SystemExit, "Start again at the center"):
+                    self.measure("right", token)
+                self.assertFalse((self.data / "positions.json").exists())
+        self.fit.assert_not_called()
 
     def test_cancel_discards_only_the_pending_session_and_built_in_mics_are_refused(self):
         with self.assertRaises(SystemExit):

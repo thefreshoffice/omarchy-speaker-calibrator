@@ -97,13 +97,69 @@ class PlayingTests(unittest.TestCase):
             recorder = mock.Mock()
             recorder.poll.return_value = 0
             with mock.patch.object(helper, "run", run), \
-                 mock.patch.object(helper, "pactl_json", return_value=[]), \
+                 mock.patch.object(helper, "pactl_json", return_value=[{"name": "alsa_output.pci-test.analog-stereo"}]), \
                  mock.patch.object(helper.subprocess, "Popen", return_value=recorder):
                 helper.record_while_playing("alsa_output.pci-test.analog-stereo", "alsa_input.pci-test.analog-stereo",
                                             1, program, Path(folder) / "out.wav", 0, 0)
         self.assertEqual(len(limits), 1)
         self.assertAlmostEqual(limits[0], 31.5 + helper.PLAY_MARGIN_SECONDS, places=3)
         self.assertGreater(limits[0], helper.COMMAND_SECONDS, "a check of half a minute would be cut off")
+
+    def test_a_pipe_in_the_place_of_the_recording_is_not_waited_for(self):
+        with tempfile.TemporaryDirectory() as folder:
+            link = Path(folder) / "link.wav"
+            link.symlink_to(self.recording(folder, 2.0).rename(Path(folder) / "real.wav"))
+            pipe = Path(folder) / "sweep.wav"
+            os.mkfifo(pipe)
+            for program in (pipe, link):
+                with self.subTest(program.name):
+                    started = time.monotonic()
+                    self.assertEqual(helper.program_seconds(program), 120.0)
+                    self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_a_length_no_recording_has_is_not_believed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            program = self.recording(folder, 2.0)
+            raw = bytearray(program.read_bytes())
+            at = raw.index(b"data") + 4
+            raw[at:at + 4] = (0xFFFFFFF0).to_bytes(4, "little")     # about twelve hours, by its header
+            program.write_bytes(bytes(raw))
+            self.assertEqual(helper.program_seconds(program), helper.PROGRAM_SECONDS_LIMIT)
+
+    def test_nothing_is_played_at_an_output_that_could_not_be_looked_at(self):
+        sink = "alsa_output.pci-test.analog-stereo"
+        for name, listing in (("the sound server does not answer", subprocess.CalledProcessError(124, "pactl")),
+                              ("the output is gone", [{"name": "alsa_output.pci-test.hdmi-stereo"}]),
+                              ("nothing is there", [])):
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                played = []
+                recorder = mock.Mock()
+                recorder.poll.return_value = 0
+                listed = mock.Mock(side_effect=listing) if isinstance(listing, Exception) \
+                    else mock.Mock(return_value=listing)
+                with mock.patch.object(helper, "run", lambda args, **options: played.append(args)), \
+                     mock.patch.object(helper, "pactl_json", listed), \
+                     mock.patch.object(helper.subprocess, "Popen", return_value=recorder):
+                    with self.assertRaisesRegex(ValueError, "could not be checked"):
+                        helper.record_while_playing(sink, "alsa_input.pci-test.analog-stereo", 1,
+                                                    self.recording(folder, 1.0), Path(folder) / "out.wav", 0, 0)
+                self.assertEqual(played, [], "a sweep went out without a look at where it would be heard")
+
+    def test_a_check_is_looked_at_on_the_speakers_behind_the_filter(self):
+        speakers = "alsa_output.pci-test.analog-stereo"
+        with tempfile.TemporaryDirectory() as folder:
+            played = []
+            recorder = mock.Mock()
+            recorder.poll.return_value = 0
+            # The filter is there, the speakers behind it are not.
+            with mock.patch.object(helper, "run", lambda args, **options: played.append(args)), \
+                 mock.patch.object(helper, "pactl_json", return_value=[{"name": helper.VIRTUAL_SINK}]), \
+                 mock.patch.object(helper.subprocess, "Popen", return_value=recorder):
+                with self.assertRaisesRegex(ValueError, "could not be checked"):
+                    helper.record_while_playing(helper.VIRTUAL_SINK, "alsa_input.pci-test.analog-stereo", 1,
+                                                self.recording(folder, 1.0), Path(folder) / "out.wav", 0, 0,
+                                                level_sink=speakers)
+            self.assertEqual(played, [])
 
     def test_a_recording_that_cannot_be_read_still_gets_a_limit(self):
         with tempfile.TemporaryDirectory() as folder:
