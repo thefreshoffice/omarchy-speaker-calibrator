@@ -90,9 +90,8 @@ asahi-audio update replaces it.
 
 ![Speaker Calibrator showing a checked result, sharing, five sound switches and the equalizer](screenshot.png)
 
-*Example from a Framework Laptop 12 with a USB mic. The 84/100 score describes
-this calibration. Of the usable frequency points, 42% met the confidence
-threshold for boosting.*
+*Example from a Slimbook Executive 14 with a USB mic. The check gave this
+calibration 80/100 and found it 65% closer to the target.*
 
 When a WirePlumber smart filter feeds the selected output, the panel names it
 above **Calibrate speakers**. A sweep aimed at the speakers can still go
