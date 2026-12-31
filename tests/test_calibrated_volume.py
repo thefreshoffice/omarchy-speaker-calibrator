@@ -847,7 +847,8 @@ class UpdateTests(VolumeTestCase):
     def test_a_tracker_from_before_the_update_is_started_again(self):
         self.changed = self.STARTED + 600.0
         self.assertTrue(helper.keep_tracker_current())
-        self.assertEqual(self.asked, [("restart", helper.LOUDNESS_SERVICE)])
+        # Its unit first: an older version's may start the tracker in another way.
+        self.assertEqual(self.asked, [("unit", helper.LOUDNESS_SERVICE), ("restart", helper.LOUDNESS_SERVICE)])
 
     def test_a_tracker_started_after_the_update_is_left_alone(self):
         for name, changed in (("an hour before", self.STARTED - 3600.0), ("in the same second", self.STARTED + 0.9)):

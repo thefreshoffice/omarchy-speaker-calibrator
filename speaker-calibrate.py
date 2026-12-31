@@ -513,6 +513,9 @@ def keep_tracker_current():
     tracker does for the calibrated output would wait that long as well.  So
     the status looks, and starts it again where it is behind.  That is
     silent: the filter itself is not touched.  Returns whether it did.
+
+    Nobody has to ask for that status.  After an update the shell builds every
+    plugin again from its new files, and the panel asks as it loads.
     """
     try:
         if not PROFILE.exists() or graph_kind() != "calibrator" or not service_active():
@@ -526,8 +529,9 @@ def keep_tracker_current():
             # start, and have it restarted at each status until that day.
             if started is None or changed is None or not started < math.floor(changed) <= time.time():
                 return False
-        else:
-            ensure_loudness_unit()
+        # The unit as this version writes it, read by systemd before the start:
+        # an older version's may start the tracker in another way.
+        ensure_loudness_unit()
         # Waited for, so that the status that follows finds it running.
         run(["systemctl", "--user", "restart" if running else "start", LOUDNESS_SERVICE], check=False)
         return True

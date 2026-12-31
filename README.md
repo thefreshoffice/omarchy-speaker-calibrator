@@ -365,9 +365,11 @@ starts enabled for a new calibration and keeps its setting across refits.
 
 The tracker keeps running with both of them off, for one more job: keeping
 the calibrated output itself out of the way. An update of the plugin replaces
-its files and restarts nothing, so the first status the panel asks for after
-one starts the tracker again on the new version; the filter keeps playing
-through that.
+its files and restarts no service, so the first status the panel asks for
+after one starts the tracker again on the new version; the filter keeps
+playing through that. Nobody has to open the panel for it: the shell builds
+the plugin again after an update, and the panel asks for its status as it
+loads.
 
 While headphones play in the speakers' place, the sound is theirs. Laptops do
 this in two ways: most switch the port of an output the speakers and the jack
