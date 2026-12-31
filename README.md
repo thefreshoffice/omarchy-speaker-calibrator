@@ -35,14 +35,6 @@ compiled libraries compatible with Python. The plugin runs without a private
 Python environment. Omarchy's Git plugin installer has no package dependency
 step of its own.
 
-### Test this branch on another laptop
-
-The install command above follows the default branch. To test a local
-checkout, run `bash tools/build-slimbook-kit.sh` in the repository and copy
-`../slimbook-speaker-test.tar.gz` to the other laptop. The
-[Slimbook guide](docs/slimbook-test.md) covers setup, comparing the built-in
-and USB mics, and restoring normal playback.
-
 ### MacBook10,1 audio setup
 
 On the 12-inch MacBook (2017), the stock audio driver can list the speakers and
