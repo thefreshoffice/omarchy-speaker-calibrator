@@ -1,6 +1,6 @@
 # Omarchy Speaker Calibrator
 
-![Speaker Calibrator 1.4. Tune it. Prove it. Auto mic levels, optional three-position EQ and a calibration score.](preview.png)
+![Speaker Calibrator 1.4. Tune it. Prove it. Auto mic levels, fuller bass, headphone-aware, calibration score. The curves across the speaker are the equalizer of a real calibration.](preview.png)
 
 Tune your laptop speakers from the Omarchy bar. The calibrator sets the mic
 level, measures each speaker and applies a custom PipeWire equalizer. A
