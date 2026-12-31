@@ -100,7 +100,8 @@ def install_measurement_support():
     started = run(
         ["omarchy", "launch", "floating", "terminal", "with", "presentation",
          support["command"]],
-        check=False,
+        # The launcher may stay for as long as the person takes in the terminal.
+        check=False, timeout=None,
     ).returncode == 0
     if not started:
         raise SystemExit(
@@ -336,9 +337,28 @@ def plugin_version():
         return "unknown"
 
 
-def run(args, *, check=True, capture=False):
-    return subprocess.run(args, check=check, text=True,
-                          capture_output=capture)
+# How long a command to the sound server, systemd or the mixer may take.  Each
+# answers within a few hundredths of a second.  One that hangs would keep the
+# plugin's lock with it, and every change in the panel would then fail until
+# the shell was restarted.
+COMMAND_SECONDS = 20.0
+TIMED_OUT = 124
+
+
+def run(args, *, check=True, capture=False, timeout=COMMAND_SECONDS):
+    """Run a command, and take one that does not end in time for one that failed.
+
+    A hang is reported the way a failure is, which every caller already deals
+    with: a non-zero exit code, or CalledProcessError where the check was
+    asked for.  ``timeout=None`` waits without end, for what waits for a person.
+    """
+    try:
+        return subprocess.run(args, check=check, text=True,
+                              capture_output=capture, timeout=timeout)
+    except subprocess.TimeoutExpired as late:
+        if check:
+            raise subprocess.CalledProcessError(TIMED_OUT, args, late.stdout, late.stderr) from late
+        return subprocess.CompletedProcess(args, TIMED_OUT, "", "")
 
 
 def pactl_json(kind):
@@ -1789,7 +1809,11 @@ class ControlSession:
             self.process = subprocess.Popen(
                 self.argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, bufsize=0)
+            # A pw-cli that stops reading fills its pipe; a write that would
+            # then wait is refused instead, and the session started again.
+            os.set_blocking(self.process.stdin.fileno(), False)
         except OSError:
+            self.close()
             return False
         time.sleep(self.CONNECT_SECONDS)
         if self.process.poll() is not None:
@@ -1804,10 +1828,10 @@ class ControlSession:
                 return False
         payload = " ".join(
             f'"{name}" {float(value):.6f}' for name, value in controls.items())
+        line = f"set-param {node_id} Props {{ params = [ {payload} ] }}\n".encode()
         try:
-            self.process.stdin.write(
-                f"set-param {node_id} Props {{ params = [ {payload} ] }}\n".encode())
-            self.process.stdin.flush()
+            if self.process.stdin.write(line) != len(line):
+                raise OSError("pw-cli is not taking what is written to it")
         except (BrokenPipeError, OSError, ValueError):
             self.close()
             return False
@@ -2705,6 +2729,21 @@ def stop_recorder(recorder):
         recorder.wait(timeout=5)
 
 
+# On top of the length of what is played: pw-play connects, plays and drains.
+PLAY_MARGIN_SECONDS = 20.0
+
+
+def program_seconds(program):
+    """How long a recording lasts, or a generous guess when it cannot be read."""
+    import wave
+
+    try:
+        with contextlib.closing(wave.open(str(program), "rb")) as audio:
+            return audio.getnframes() / float(audio.getframerate())
+    except (OSError, EOFError, ValueError, ZeroDivisionError, wave.Error):
+        return 120.0
+
+
 def record_while_playing(
     sink_name, mic_name, channels, program, recording, lead_seconds, tail_seconds, *, level_sink=None
 ):
@@ -2731,7 +2770,8 @@ def record_while_playing(
         for sink in sinks:
             if sink.get("name") == (level_sink or sink_name):
                 refuse_headphone_port(sink)
-        run(["pw-play", *PLAIN_STREAM, f"--target={sink_name}", str(program)])
+        run(["pw-play", *PLAIN_STREAM, f"--target={sink_name}", str(program)],
+            timeout=program_seconds(program) + PLAY_MARGIN_SECONDS)
         time.sleep(tail_seconds)
     finally:
         stop_recorder(recorder)
@@ -3048,6 +3088,10 @@ def write_owed_volumes(owed):
             OWED_VOLUME_STATE.unlink()
 
 
+# The record is held for a read and a write, which take a few milliseconds.
+OWED_LOCK_SECONDS = 2.0
+
+
 @contextlib.contextmanager
 def owed_volumes_locked():
     """One helper at a time reads the record and writes it back.
@@ -3060,7 +3104,18 @@ def owed_volumes_locked():
     with contextlib.suppress(OSError):
         secure_directory(DATA)
         descriptor = os.open(DATA, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        # Not waited for without end: whoever keeps it must not stop every
+        # start of the helper.  Without it this goes on as it does when the
+        # folder cannot be opened.
+        deadline = time.monotonic() + OWED_LOCK_SECONDS
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
     try:
         yield
     finally:
@@ -6261,14 +6316,21 @@ def _pink_noise(seconds, rate, seed):
     return noise / np.max(np.abs(noise))
 
 
+# Twenty seconds of sound, decoded or measured; ffmpeg needs a second or two.
+FFMPEG_SECONDS = 120.0
+
+
 def vendor_test_signal(reference, rate):
     """A hot master to run through the chain: a track, or pink noise."""
     if reference:
-        proc = subprocess.run(
-            ["/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-i", str(reference), "-t", str(VENDOR_REFERENCE_SECONDS),
-             "-ac", "2", "-ar", str(rate), "-f", "f32le", "-"],
-            capture_output=True, check=False,
-        )
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-i", str(reference), "-t", str(VENDOR_REFERENCE_SECONDS),
+                 "-ac", "2", "-ar", str(rate), "-f", "f32le", "-"],
+                capture_output=True, check=False, timeout=FFMPEG_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            raise SystemExit(f"ffmpeg took too long to read {reference}.")
         if proc.returncode != 0 or not proc.stdout:
             raise SystemExit(f"ffmpeg could not read {reference}: {proc.stderr.decode('utf-8', 'ignore')[:200]}")
         signal = np.frombuffer(proc.stdout, dtype=np.float32).astype(float)
@@ -6285,11 +6347,14 @@ def ebur128_lra(signal, rate):
     if not shutil.which("ffmpeg"):
         return None
     pcm = np.clip(signal, -1.0, 1.0).astype(np.float32).tobytes()
-    proc = subprocess.run(
-        ["/usr/bin/ffmpeg", "-nostdin", "-v", "info", "-f", "f32le", "-ar", str(rate), "-ac", "2", "-i", "-",
-         "-af", "ebur128=framelog=quiet", "-f", "null", "-"],
-        input=pcm, capture_output=True, check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/ffmpeg", "-nostdin", "-v", "info", "-f", "f32le", "-ar", str(rate), "-ac", "2", "-i", "-",
+             "-af", "ebur128=framelog=quiet", "-f", "null", "-"],
+            input=pcm, capture_output=True, check=False, timeout=FFMPEG_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return None
     match = re.search(r"LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", proc.stderr.decode("utf-8", "ignore"))
     return float(match.group(1)) if match else None
 
