@@ -720,13 +720,20 @@ class PlaybackLevelTests(unittest.TestCase):
     def test_sweeps_ignore_remembered_application_volumes(self):
         played = []
         with (mock.patch.object(speaker_calibrate, "run", side_effect=lambda args, **k: played.append(args)),
-              mock.patch.object(speaker_calibrate, "pactl_json", return_value=[]),
+              mock.patch.object(speaker_calibrate, "pactl_json", return_value=[{"name": SINK}]),
               mock.patch.object(speaker_calibrate, "stop_recorder"),
               mock.patch.object(speaker_calibrate.time, "sleep"),
               mock.patch.object(speaker_calibrate.subprocess, "Popen") as recorder):
             speaker_calibrate.record_while_playing(SINK, MIC, 1, "sweep.wav", "out.wav", 0, 0)
         for command in (played[0], recorder.call_args.args[0]):
             self.assertIn("state.restore-props = false", " ".join(command))
+        # A sweep stays on the output it is aimed at: not sent to the default when that
+        # output is gone, not moved along with the default, not linked anew elsewhere.
+        # The first alone ends every sweep aimed at the default output.
+        self.assertEqual(played[0][0], "pw-play")
+        for pin in ("node.dont-fallback = true", "node.dont-move = true", "node.dont-reconnect = true"):
+            self.assertIn(pin, " ".join(played[0]))
+            self.assertNotIn(pin, " ".join(recorder.call_args.args[0]))
 
 
 class HotMicrophoneTests(unittest.TestCase):

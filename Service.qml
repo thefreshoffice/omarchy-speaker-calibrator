@@ -62,6 +62,8 @@ Item {
   readonly property int _maxOutput: 262144
   readonly property int _maxError: 8192
   property bool _overflowed: false
+  // The end of the error stream that is not a whole line yet.
+  property string _errorLine: ""
 
   // What the panel starts by itself: opening it, refreshing, remembering a
   // pick.  None of these is an answer to a failure, so none of them may take
@@ -98,7 +100,9 @@ Item {
       : operation === "share" ? "Sharing the calibration…" : "Working…"
     _stdout = ""
     _stderr = ""
+    _errorLine = ""
     _overflowed = false
+    killTimer.stop()
     // Keep mise/user-site packages from shadowing Arch's matched NumPy/SciPy
     // pair.  -s disables only the user site; /usr/lib Python packages remain.
     process.command = ["/usr/bin/env", "-u", "PYTHONHOME", "-u", "PYTHONPATH",
@@ -360,6 +364,45 @@ Item {
     else _stdout += chunk
   }
 
+  // The error stream carries the helper's progress lines between its
+  // messages, so it is taken apart into lines here.  It is read in chunks all
+  // the same: a reader that splits lines itself holds a whole line in memory
+  // before any limit applies to it, and a line need never end.
+  function _collectError(chunk) {
+    if (_overflowed) return
+    var lines = (_errorLine + chunk).split("\n")
+    var rest = lines.pop()
+    for (var i = 0; i < lines.length; i++) _errorLineRead(lines[i])
+    if (rest.length > _maxError) {
+      _errorLine = ""
+      _collect(rest, true)
+      return
+    }
+    _errorLine = rest
+  }
+
+  function _errorLineRead(line) {
+    if ((phase === "measure" || phase === "verify" || phase === "refine") && line.startsWith("progress "))
+      // Shown in the panel's heading, which the shell draws: no markup.
+      message = line.slice(9, 200).replace(/[<>&]/g, "")
+    else _collect(line + "\n", true)
+  }
+
+  function _finishError() {
+    var rest = _errorLine
+    _errorLine = ""
+    if (rest.length) _errorLineRead(rest)
+  }
+
+  // The panel starts with three reads, one after the other: the last known
+  // state, the devices, the status.  The status is also what keeps the volume
+  // follower on the version of the plugin that is installed, so it is asked
+  // for whether or not the two before it gave an answer.
+  function _continueStartup(ended) {
+    if (ended === "cache") Qt.callLater(root.refresh)
+    else if (ended === "devices") Qt.callLater(root.refreshStatus)
+  }
+
   // If the term did not land, insist.
   Timer {
     id: killTimer
@@ -399,20 +442,24 @@ Item {
       onRead: function (chunk) { root._collect(chunk, false) }
     }
     stderr: SplitParser {
-      splitMarker: "\n"
-      onRead: function (line) {
-        if ((root.phase === "measure" || root.phase === "verify" || root.phase === "refine") && line.startsWith("progress "))
-          root.message = line.slice(9, 200)
-        else root._collect(line + "\n", true)
-      }
+      splitMarker: ""
+      onRead: function (chunk) { root._collectError(chunk) }
     }
     onExited: function(exitCode) {
+      root._finishError()
+      // It has ended.  Left running, the timer would end the next run in its place.
+      killTimer.stop()
       var raw = String(root._stdout || "").trim()
       var err = String(root._stderr || "").trim()
+      var ended = root.phase
+      // The last known state is only there to draw from sooner: without it
+      // the status that follows says the same, so its failure is not shown.
+      var shown = ended !== "cache"
       if (root._overflowed) {
-        root.error = "The helper produced more output than the panel will read."
+        if (shown) root.error = "The helper produced more output than the panel will read."
         root.message = ""
         root.phase = ""
+        root._continueStartup(ended)
         return
       }
       if (exitCode !== 0) {
@@ -428,9 +475,10 @@ Item {
             return
           }
         } catch (notJson) {}
-        root.error = err || raw || "Operation failed"
+        if (shown) root.error = err || raw || "Operation failed"
         root.message = ""
         root.phase = ""
+        root._continueStartup(ended)
         return
       }
       try {
@@ -649,7 +697,10 @@ Item {
           root.message = "Calibration stopped and removed from the output"
         }
       } catch (exception) {
-        root.error = "Invalid response from calibration helper"
+        if (shown) root.error = "Invalid response from calibration helper"
+        root.phase = ""
+        root._continueStartup(ended)
+        return
       }
       root.phase = ""
     }

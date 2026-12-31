@@ -11,6 +11,13 @@ keys resolve through a DSP sink to the device behind it so that they move real
 loudness and the processing keeps seeing full-scale input, which means the
 filter's own volume sits at full however quiet the room is.
 
+Except while headphones have taken the speaker output away: the keys then turn
+the filter itself down or mute it, and it would stay that way once the speakers
+are back.  So this also keeps the filter itself out of the way, whether or not
+there is a contour to follow: it lets headphones have the sound while they
+play in the speakers' place, and it hands a volume or mute left on the filter
+to the speakers.
+
 It holds one subscription open for the life of the service rather than
 resubscribing after every change: restarting it each time leaves a window in
 which a volume move is missed, and a missed move leaves the wrong contour
@@ -54,6 +61,21 @@ RAMP_INTERVAL_SECONDS = 0.02
 # level it ended at is applied once; the limit keeps a slider drag responsive.
 SETTLE_SECONDS = 0.12
 SETTLE_LIMIT_SECONDS = 0.6
+# pactl does not say when its subscription is up. Speakers that came back just
+# before it was would go unnoticed, so by then the volumes are read once more.
+SUBSCRIBE_SECONDS = 1.0
+# How long the filter's own volume has to stand still before it is handed to
+# the speakers.  Handing it on puts a slider back at 100%, and one that is
+# still being dragged would be handed on again with every step, each on top
+# of the last.  A follower that has only just started waits as long: the
+# outputs it finds may still be arriving, and speakers read a moment before
+# the sound server gave them their volume back would get the filter's share
+# of the wrong volume.  Speakers that have only just come back wait as long,
+# for the same reason; until then the two volumes still multiply to what was
+# heard before.
+STEADY_SECONDS = 1.0
+# The filter's own volume before the first look at it.
+UNSEEN = object()
 
 
 def load_helper():
@@ -62,6 +84,23 @@ def load_helper():
     sys.path.insert(0, str(HELPER.parent))
     spec.loader.exec_module(module)
     return module
+
+
+class Steady:
+    """Tells when a value has stood still for STEADY_SECONDS."""
+
+    def __init__(self):
+        self.value = UNSEEN
+        self.since = 0.0
+
+    def wait(self, value, now):
+        """How much longer this value has to stand still; 0 when it has.
+
+        The first value has to stand as long as any other.
+        """
+        if value != self.value:
+            self.value, self.since = value, now
+        return max(0.0, self.since + STEADY_SECONDS - now)
 
 
 class Tracker:
@@ -78,6 +117,19 @@ class Tracker:
         self.running = True
         self.session = None
         self.events = None
+        # Missing from an older helper and from the tests' stand-ins.
+        self.settle = getattr(helper, "settle_filter_volume", None)
+        self.step_aside = getattr(helper, "step_aside", None)
+        # Whether the filter's own volume and mute have stood still, with the
+        # speakers there or away as they are now.
+        self.filter_rest = Steady()
+        # Whether the filter's file has been looked at.
+        self.filter_file_seen = False
+        # When to look again without a change of any sink to prompt it.
+        self.look_again = None
+        # Whether the speakers cannot be heard now: gone, or on headphones.
+        self.away = False
+        self.clock = time.monotonic
 
     def stop(self, *_):
         self.running = False
@@ -207,45 +259,128 @@ class Tracker:
             # it builds on has to come from the same profile.
             self.input_gain = float(
                 (profile.get("fit") or {}).get("input_gain_linear", 1.0))
-            # The device behind the filter, not the filter: the volume keys
-            # resolve through it, so its own volume never moves.
+            # The device behind the filter, not the filter, whose own volume
+            # is kept at full.
             self.sink = self.helper.listening_sink(profile)
             self.profile_stamp = stamp
         return self.enabled
 
     def follow_volume(self):
         """Defer changes while a sweep, verification or switch owns the graph."""
+        self.refresh_filter_file()
         if self.helper.compare_state()["bypass"]:
             # The transparent graph owns the limiter gain until reactivation.
             self.applied_db = None
-            return True
+            if self.settle is None:
+                return True
+            follow = self.mind_output
+        else:
+            follow = self._follow_volume
         try:
             with self.helper.state_lock():
-                return self._follow_volume()
+                return follow()
         except SystemExit:
             return False
 
+    def give_way(self):
+        """Hand the sound over or take it back now, without waiting out a burst.
+
+        Until it is done the headphones get the speakers' correction, or the
+        speakers play without theirs, and both are heard.
+        """
+        if self.step_aside is None:
+            return
+        try:
+            with self.helper.state_lock():
+                self.step_aside()
+        except SystemExit:
+            pass
+
+    def mind_output(self):
+        """Keep the filter itself out of the way; False when that failed.
+
+        While headphones play in the speakers' place the default output is
+        handed to them at once.  A volume or mute left on the filter goes to
+        the speakers once it has stood still for a moment, also when the
+        follower has only just started.
+        """
+        helper = self.helper
+        try:
+            sinks = helper.pactl_json("sinks")
+        except (subprocess.CalledProcessError, ValueError, OSError):
+            return False
+        if self.step_aside is not None and not self.step_aside(sinks):
+            return False
+        self.away = helper.speakers_away(sinks, helper.listening_sink())
+        ours = next((item for item in sinks if item.get("name") == helper.VIRTUAL_SINK), None)
+        seen = None if ours is None else (
+            tuple(helper.sink_volume_values(sinks, helper.VIRTUAL_SINK) or ()), ours.get("mute") is True,
+            self.away)
+        now = self.clock()
+        wait = self.filter_rest.wait(seen, now)
+        if wait > 0:
+            self.look_again = now + wait
+            return True
+        return self.settle(sinks)
+
     def _follow_volume(self):
+        # First, so that the level read below is the one that is heard.
+        if self.settle is not None and not self.mind_output():
+            return False
         if not self.wanted():
             return self.apply(0.0, enabled=False) if self.applied_db is not None else True
+        if self.away:
+            # The volume there is the headphones' now, or nobody's.  The
+            # contour stays as the speakers left it, for when they are back.
+            return True
         volume = self.helper.sink_volume_db(self.sink or self.helper.VIRTUAL_SINK)
         if self.applied_db is not None and abs(volume - self.applied_db) < VOLUME_EPSILON_DB:
             return True
         return self.apply(volume)
 
-    def run(self):
-        if not self.wanted():
-            # Started with the compensation switched off: the unit stays
-            # registered between switches, so this happens at every login that
-            # is not using it.  There is nothing to follow, so do not hold a
-            # subscription open for it.
+    def refresh_filter_file(self):
+        """Once: a filter file from an older version gets what it lacks.
+
+        Left for the next look while a measurement or a switch holds the state.
+        """
+        if self.filter_file_seen:
             return
+        refresh = getattr(self.helper, "refresh_filter_file", None)
+        try:
+            if refresh is not None:
+                with self.helper.state_lock():
+                    refresh()
+            self.filter_file_seen = True
+        except SystemExit:
+            pass
+
+    def run(self):
+        if not self.wanted() and self.profile_stamp is None:
+            # No calibration at all, so no speakers to keep right either.
+            return
+        self.refresh_filter_file()
         while self.running:
             if not self.follow_volume():
                 self.pause()
                 continue
             if not self.watch():
                 self.pause()
+
+    def wait_out_burst(self, out):
+        """Let a burst of changes end before acting on it; False when the subscription ended."""
+        deadline = time.monotonic() + SETTLE_LIMIT_SECONDS
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([out], [], [], SETTLE_SECONDS)
+            if not ready:
+                break
+            line = out.readline()
+            if not line:
+                return False
+            if b"'new' on sink" in line:
+                # A headphone output that replaces the speakers' own arrives
+                # after theirs has gone.
+                self.give_way()
+        return True
 
     def watch(self):
         """Follow every sink change for as long as the subscription lives."""
@@ -260,9 +395,19 @@ class Tracker:
         self.events = events
         try:
             out = events.stdout
+            second_look = self.clock() + SUBSCRIBE_SECONDS
+            if self.look_again is None or self.look_again > second_look:
+                self.look_again = second_look
             # Checked before every wait: a stop that arrived while the volume
             # was being followed found no subscription to end.
             while self.running:
+                if self.look_again is not None:
+                    ready, _, _ = select.select([out], [], [], max(0.0, self.look_again - self.clock()))
+                    if not ready:
+                        self.look_again = None
+                        if not self.follow_volume():
+                            return False
+                        continue
                 line = out.readline()
                 if not line:
                     return False
@@ -270,19 +415,10 @@ class Tracker:
                     return True
                 if b"on sink" not in line:
                     continue
-                # Let a burst of changes end before acting on it.
-                ended = False
-                deadline = time.monotonic() + SETTLE_LIMIT_SECONDS
-                while time.monotonic() < deadline:
-                    ready, _, _ = select.select([out], [], [], SETTLE_SECONDS)
-                    if not ready:
-                        break
-                    if not out.readline():
-                        ended = True
-                        break
-                if not self.follow_volume():
-                    return False
-                if ended:
+                self.look_again = None
+                self.give_way()
+                alive = self.wait_out_burst(out)
+                if not self.follow_volume() or not alive:
                     return False
             return True
         finally:

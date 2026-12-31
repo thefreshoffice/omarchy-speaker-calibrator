@@ -35,14 +35,6 @@ compiled libraries compatible with Python. The plugin runs without a private
 Python environment. Omarchy's Git plugin installer has no package dependency
 step of its own.
 
-### Test this branch on another laptop
-
-The install command above follows the default branch. To test a local
-checkout, run `bash tools/build-slimbook-kit.sh` in the repository and copy
-`../slimbook-speaker-test.tar.gz` to the other laptop. The
-[Slimbook guide](docs/slimbook-test.md) covers setup, comparing the built-in
-and USB mics, and restoring normal playback.
-
 ### MacBook10,1 audio setup
 
 On the 12-inch MacBook (2017), the stock audio driver can list the speakers and
@@ -98,9 +90,8 @@ asahi-audio update replaces it.
 
 ![Speaker Calibrator showing a checked result, sharing, five sound switches and the equalizer](screenshot.png)
 
-*Example from a Framework Laptop 12 with a USB mic. The 84/100 score describes
-this calibration. Of the usable frequency points, 42% met the confidence
-threshold for boosting.*
+*Example from a Slimbook Executive 14 with a USB mic. The check gave this
+calibration 80/100 and found it 65% closer to the target.*
 
 When a WirePlumber smart filter feeds the selected output, the panel names it
 above **Calibrate speakers**. A sweep aimed at the speakers can still go
@@ -110,15 +101,18 @@ stay out of the calibration, turn it off and re-scan the devices first.
 ### Switching calibrations
 
 Every calibration that played is kept in the **Calibrations** list: the last
-ten of your own, every one you pin, and the ones shared for your model that
-you loaded. Click a row to play it. For the same speakers only the filter's
+ten of your own you played, the last twenty shared for your model that you
+loaded, and every one you pin, up to twenty pins. Click a row to play it. For the same speakers only the filter's
 settings change, so the sound switches without stopping. A calibration for
 other speakers, or the first switch after an update, restarts the tuning,
 which costs a tick of a few hundredths of a second; only what was playing
 through the calibration is put back on it afterwards. Nothing runs or uses
 memory for the calibrations that are not playing; they are small files on
-disk. The pin keeps one past the last
-ten, and the bin deletes one that is not playing. Deep bass and the loudness
+disk. The pin keeps one past those
+limits until you unpin it, and the bin deletes one that is not playing. If
+the list itself is damaged, the panel says so and nothing in it changes until
+you move `library/index.json` away; the list is then rebuilt from the
+calibrations on disk, without their pins. Deep bass and the loudness
 compensation are switches of this machine, so they stay as they are when you
 switch.
 
@@ -218,7 +212,14 @@ microphone, which cannot tell quiet music from a fan.
 On laptops where the speakers and headphone jack share an output, the plugin
 checks the active port before each probe and sweep playback. If it reports
 headphones, unplug them and start again. Keep them unplugged while measuring,
-as switching ports cannot stop a sweep already playing.
+as switching ports cannot stop a sweep already playing. A calibration sweep is
+played straight to the speakers and stays there: it does not follow another
+output that becomes the default meanwhile, and on laptops that take the
+speaker output away for headphones it stops instead of moving to them. A
+speaker output that cannot be seen right before a sweep ends the measurement.
+A check plays through the calibrated output, which sends its sound on as it
+does with music, so on those laptops headphones plugged in while one plays
+get the rest of that sweep too.
 
 **Every measurement starts from the same point**, a recalibration and a check
 as much as the first run. The speakers go to their hardware's 0 dB, which is
@@ -369,6 +370,37 @@ is the reference: it does nothing there and more the further down you play.
 It shares the background volume tracker with **Fuller bass**. Loudness
 starts enabled for a new calibration and keeps its setting across refits.
 
+The tracker keeps running with both of them off, for one more job: keeping
+the calibrated output itself out of the way. An update of the plugin replaces
+its files and restarts no service, so the first status the panel asks for
+after one starts the tracker again on the new version; the filter keeps
+playing through that. Nobody has to open the panel for it: the shell builds
+the plugin again after an update, and the panel asks for its status as it
+loads.
+
+While headphones play in the speakers' place, the sound is theirs. Laptops do
+this in two ways: most switch the port of an output the speakers and the jack
+share, others remove the speaker output and add a headphone output of the same
+sound card. Either way the tracker makes that output the default, so the
+headphones never get the speakers' correction and the volume keys reach them.
+Unplug them and the sound returns to the calibrated speakers, unless you chose
+another output in the meantime. Only headphones on the speakers' own sound
+card count; a monitor or a Bluetooth speaker stays yours to choose.
+
+The calibrated output's own volume belongs at 100%, unmuted; you turn the
+speakers behind it up and down. If it is turned down or muted anyway, in a
+mixer, or by the volume keys while no output stood behind it, the tracker
+hands that to the speakers: the same loudness, speakers first, and a mute
+stays a mute. A slider that is still being dragged is handed on once, when it
+rests, and speakers that have just come back get a second to be given their
+own volume first. A balance set on it stays there when the speakers have other
+channels than its two. A restart brings the calibrated output up at 100%,
+unmuted, because the sound server is told not to restore a volume or mute for
+it; what it is turned down by at that moment goes to the speakers first, or
+back onto it while the speakers are away. A calibration installed by an older
+version gets that the first time the tracker starts, and it takes effect at
+the start after that; nothing is restarted for it.
+
 ### Which microphones can measure
 
 The list offers real capture devices and nothing else. A Bluetooth headset
@@ -464,8 +496,8 @@ Only the curve is kept, a few kilobytes, never the recording.
 The whole point is that a bad measurement cannot damage anything or make the
 sound worse than it started.
 
-- One filter section may cut at most 12 dB, and the whole correction is held
-  to -15 dB at any frequency. With an uncalibrated built-in microphone the
+- The whole correction is held to -15 dB at any frequency, and no single
+  filter section cuts deeper than that. With an uncalibrated built-in microphone the
   limit tightens by frequency: -6 dB at 160 Hz, -8 dB at 10 kHz, the full
   -15 dB only in the reliable midrange.
 - Boosts are spent from a budget, not merely capped. Every decibel is
@@ -614,7 +646,9 @@ Nothing, until you press a button that says so. There is no telemetry, no
 update check and no account of ours. Two things can reach the internet, both
 to one public repository on GitHub,
 [omarchy-speaker-profiles](https://github.com/thefreshoffice/omarchy-speaker-profiles),
-and neither happens by itself:
+and neither happens by itself. Apart from those, **Install missing packages**
+opens a terminal in which Omarchy's package manager downloads the packages it
+names from its own repositories, once you approve that there.
 
 - **Looking for calibrations shared for your machine.** The panel asks once
   whether it may. After a yes it requests one small file, the list for your
@@ -667,8 +701,9 @@ Press **Switch off completely** in the panel first, under Tune the fit. That res
 the services, ends an exported tuning that is on trial and removes its files,
 and takes the filter out of the audio path. If the plugin is
 removed while a calibration is still active, the PipeWire filter keeps running
-from the files below until they are deleted or the machine restarts, and the
-panel is no longer there to switch it off.
+from the files below, and starts again at every login because its service
+stays enabled, until they are deleted. The panel is no longer there to switch
+it off.
 
 Removing the plugin deletes its own directory and nothing else. These are
 created outside it and stay behind:
@@ -677,17 +712,21 @@ created outside it and stay behind:
 | --- | --- |
 | `~/.config/systemd/user/omarchy-speaker-tuning.service` | runs the filter graph |
 | `~/.config/systemd/user/omarchy-speaker-loudness.service` | follows the volume for Loudness and Fuller bass |
+| `~/.config/systemd/user/graphical-session.target.wants/omarchy-speaker-tuning.service` and `…/omarchy-speaker-loudness.service` | the links that start the two services at login; `systemctl --user disable` removes them |
 | `~/.config/pipewire/omarchy-speaker-tuning.conf` | the filter sink |
 | `~/.config/pipewire/omarchy-speaker-tuning.conf.d/90-tuning.conf` | the measured filters |
 | `~/.config/systemd/user/omarchy-speaker-trial.service` | only while an exported tuning is on trial; Switch off completely removes it |
 | `~/.config/pipewire/omarchy-speaker-trial.conf` | the trial's sink, same lifetime |
 | `~/.config/pipewire/omarchy-speaker-trial.conf.d/90-trial.conf` | the trial's filters, same lifetime |
-| `~/.local/share/omarchy-speaker-calibrator/` | profiles, checks, and the recorded sweeps; also `registry.json` (your answer about looking online, links to what you shared and which calibration each came from) and `registry-cache.json` (the last list for your model) |
+| `~/.local/share/omarchy-speaker-calibrator/` | profiles, checks, and the recorded sweeps; `library/` with every calibration in the list; also `registry.json` (your answer about looking online, links to what you shared and which calibration each came from) and `registry-cache.json` (the last list for your model) |
 | `~/.local/share/omarchy-speaker-calibrator/microphone-processing-restore.json` | exists only during a measurement: which microphone switches to put back |
 | `~/.local/share/omarchy-speaker-calibrator/speaker-volume-restore.json` | exists only during a measurement: the speaker volume to put back |
 | `~/.local/share/omarchy-speaker-calibrator/microphone-volume-restore.json` | exists only during a measurement that changed the microphone's input level: what to put back |
 | `~/.local/share/omarchy-speaker-calibrator/volume-restore-owed.json` | exists only after speakers or a microphone were pulled out during a measurement, for a week at most: the volume to give them back when they return |
+| `~/.local/share/omarchy-speaker-calibrator/stepped-aside.json` | exists only while headphones play in the speakers' place: which output the sound was handed to, to take it back from |
+| `~/.local/share/omarchy-speaker-calibrator/positions.json` | exists only between the positions of a three-position measurement: what was measured so far |
 | `~/Downloads/*.speaker-calibration.json` | calibrations you exported, or that someone gave you |
+| `~/Downloads/*.svg` | the graph written beside each exported calibration, under the same name |
 | `~/Downloads/omarchy-tuning-*/` | vendor tunings you exported |
 
 The files in Downloads are yours: the plugin wrote them because you pressed
@@ -696,8 +735,9 @@ Export and never deletes them. On Apple Silicon, the copy of
 made by hand following the setup above; delete it to hide the raw microphone
 array again.
 
-Those recordings are audio captured in your room by your microphone. Nothing
-is ever sent anywhere, but they survive removal until deleted.
+The recorded sweeps in that folder are audio captured in your room by your
+microphone. They are never uploaded, also not when you share a calibration,
+but they survive removal until deleted.
 
 To remove all of it after disabling:
 
@@ -711,6 +751,8 @@ rm -f ~/.config/systemd/user/omarchy-speaker-tuning.service \
       ~/.config/pipewire/omarchy-speaker-tuning.conf.d/90-tuning.conf \
       ~/.config/pipewire/omarchy-speaker-trial.conf \
       ~/.config/pipewire/omarchy-speaker-trial.conf.d/90-trial.conf
+rmdir ~/.config/pipewire/omarchy-speaker-tuning.conf.d \
+      ~/.config/pipewire/omarchy-speaker-trial.conf.d 2>/dev/null
 systemctl --user daemon-reload
 rm -rf ~/.local/share/omarchy-speaker-calibrator
 ```

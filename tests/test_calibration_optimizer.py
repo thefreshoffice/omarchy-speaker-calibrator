@@ -1643,7 +1643,7 @@ class MicrophoneCandidateTests(unittest.TestCase):
         # HFP and HSP are mono and narrowband with gain control and noise
         # suppression inside the headset: a measurement through one describes
         # the headset, and the fit would correct the speakers to it.
-        for name in ("bluez_input.80:C3:BA:81:E7:90",
+        for name in ("bluez_input.12:34:56:AB:CD:EF",
                      "bluez_input.AA:BB:CC:DD:EE:FF.1"):
             self.assertFalse(speaker_calibrate.is_measurement_microphone(name), name)
 
@@ -1653,7 +1653,7 @@ class MicrophoneCandidateTests(unittest.TestCase):
 
     def test_the_speaker_side_already_had_this_rule(self):
         # The asymmetry was the bug: outputs were filtered, inputs were not.
-        self.assertFalse(speaker_calibrate.is_physical_sink("bluez_output.80_C3_BA_81_E7_90.1"))
+        self.assertFalse(speaker_calibrate.is_physical_sink("bluez_output.12_34_56_AB_CD_EF.1"))
         self.assertTrue(speaker_calibrate.is_physical_sink("alsa_output.pci-0000_00_1f.3.analog-stereo"))
 
     def test_monitor_and_spdif_outputs_are_not_the_laptop_s_speakers(self):
@@ -2225,7 +2225,7 @@ class SharedCalibrationTests(unittest.TestCase):
                 ran.assert_not_called()
         for name in ("alsa_output.pci-0000_00_1f.3.analog-stereo", "audio_effect.j413-convolver",
                      "alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Speaker__sink",
-                     "alsa_output.usb-Sennheiser_BTD_700_09B88CA972B269AB3C08-02.analog-stereo"):
+                     "alsa_output.usb-Sennheiser_BTD_700_0123456789ABCDEF0123-02.analog-stereo"):
             self.assertEqual(speaker_calibrate.checked_sink_name(name), name)
 
     def test_a_raw_device_behind_a_protected_sink_is_not_a_match(self):
@@ -2247,6 +2247,24 @@ class SharedCalibrationTests(unittest.TestCase):
         for when in ('$(id)      ', '";rm -rf ~', "2026-09-1`", "", None, 20260916):
             shared = self.shared(); shared["profile"]["created_at"] = when
             with self.assertRaisesRegex(ValueError, "date", msg=repr(when)):
+                valid(shared)
+
+    def test_the_older_stage_count_is_held_to_one_or_two(self):
+        # It is read when a profile has no highpass object, and the panel's
+        # equalizer draws one section per stage.
+        valid = speaker_calibrate.valid_shared_payload
+        for stages in (1, 2):
+            shared = self.shared(); shared["profile"]["fit"]["highpass_stages"] = stages
+            valid(shared)
+        for stages in (0, 3, 10 ** 9, 2.5, "2", None, True, 1.0, 2.0):
+            shared = self.shared(); shared["profile"]["fit"]["highpass_stages"] = stages
+            with self.assertRaisesRegex(ValueError, "stages", msg=repr(stages)):
+                valid(shared)
+        # The count in the highpass object is held to the same whole numbers.
+        for stages in (True, 2.0):
+            shared = self.shared()
+            shared["profile"]["fit"]["highpass"] = {"frequency_hz": 120.0, "q": 0.707, "stages": stages}
+            with self.assertRaisesRegex(ValueError, "stages", msg=repr(stages)):
                 valid(shared)
 
     def test_files_built_to_break_the_parser_do_not_break_the_panel(self):
@@ -2281,12 +2299,12 @@ class SharedCalibrationTests(unittest.TestCase):
 
     def test_the_export_carries_no_path_and_no_device_serial(self):
         profile = self.profile()
-        profile["microphone"]["name"] = "alsa_input.usb-Sennheiser_BTD_700_09B88CA972B269AB3C08-02.mono-fallback"
+        profile["microphone"]["name"] = "alsa_input.usb-Sennheiser_BTD_700_0123456789ABCDEF0123-02.mono-fallback"
         profile["measurement"] = {"microphone_calibration": {
             "path": "/home/someone/Documents/umik-7091234.txt", "points": 512, "kind": "frequency-response"}}
         self.install_active(profile)
         text = (self.downloads / speaker_calibrate.export_profile()["file"]).read_text()
-        for private in ("/home/", "someone", "7091234", "09B88CA972B269AB3C08"):
+        for private in ("/home/", "someone", "7091234", "0123456789ABCDEF0123"):
             self.assertNotIn(private, text)
         exported = json.loads(text)["profile"]
         self.assertEqual(exported["measurement"]["microphone_calibration"], {"points": 512, "kind": "frequency-response"})
@@ -2485,7 +2503,7 @@ class InstallDefaultsTests(unittest.TestCase):
     def test_a_new_calibration_follows_the_volume_by_default(self):
         self.assertEqual(speaker_calibrate.LOUDNESS_COMPENSATION_DEFAULT, "on")
 
-    def test_installing_starts_or_stops_the_tracker_to_match_the_profile(self):
+    def test_installing_starts_or_idles_the_tracker_to_match_the_profile(self):
         calls = []
         patches = [
             mock.patch.object(speaker_calibrate, "install_profile", lambda profile: "live"),
@@ -2493,14 +2511,14 @@ class InstallDefaultsTests(unittest.TestCase):
             mock.patch.object(speaker_calibrate, "sink_volume_db", lambda sink: 0.0),
             mock.patch.object(speaker_calibrate, "listening_sink", lambda profile: "sink"),
             mock.patch.object(speaker_calibrate, "start_loudness_tracker", lambda: calls.append("start")),
-            mock.patch.object(speaker_calibrate, "stop_loudness_tracker", lambda: calls.append("stop")),
+            mock.patch.object(speaker_calibrate, "idle_loudness_tracker", lambda: calls.append("idle")),
         ]
         for patch in patches:
             patch.start(); self.addCleanup(patch.stop)
         base = {"quality": {"accepted": True}, "fit": {"filters": []}, "speaker": {"name": "s"}}
         speaker_calibrate.install_now({**base, "loudness_compensation": "on"})
         speaker_calibrate.install_now({**base, "loudness_compensation": "off"})
-        self.assertEqual(calls, ["start", "stop"])
+        self.assertEqual(calls, ["start", "idle"])
 
 
 class VendorTrialTests(unittest.TestCase):
@@ -2633,8 +2651,10 @@ class RecorderCleanupTests(unittest.TestCase):
         recorder = FakeRecorder()
         with mock.patch.object(speaker_calibrate.subprocess, "Popen", return_value=recorder) as popen, \
                 mock.patch.object(speaker_calibrate, "run", side_effect=subprocess.CalledProcessError(1, "pw-play")), \
+                mock.patch.object(speaker_calibrate, "pactl_json", return_value=[{"name": "alsa_output.synthetic"}]), \
                 mock.patch.object(speaker_calibrate.time, "sleep"):
-            with self.assertRaises(subprocess.CalledProcessError):
+            # In words: it is what the panel shows.
+            with self.assertRaisesRegex(ValueError, "did not play to the end on the speaker output"):
                 speaker_calibrate.record_while_playing(
                     "alsa_output.synthetic", "mic", 1, Path("/tmp/p.wav"), Path("/tmp/r.wav"), 0, 0)
         self.assertEqual(recorder.signals, [speaker_calibrate.signal.SIGINT])
