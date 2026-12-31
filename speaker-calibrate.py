@@ -467,6 +467,62 @@ def forget_loudness_tracker():
     forget_stepped_aside()
 
 
+# Every Python file of the plugin: what the tracker runs.
+PLUGIN_CODE = ("loudness-tracker.py", "speaker-calibrate.py", "calibration_dsp.py", "calibration_io.py",
+               "calibration_levels.py", "calibration_optimizer.py", "calibration_share.py")
+
+
+def tracker_state():
+    """Whether the tracker runs, and when it started: seconds since 1970, or None."""
+    shown = run(["systemctl", "--user", "show", LOUDNESS_SERVICE, "--timestamp=unix",
+                 "-p", "ActiveState", "-p", "ExecMainStartTimestamp"], check=False, capture=True).stdout
+    fields = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+    started = fields.get("ExecMainStartTimestamp", "")
+    return (fields.get("ActiveState") == "active",
+            int(started[1:]) if re.fullmatch(r"@[0-9]{1,12}", started) else None)
+
+
+def plugin_code_changed_at():
+    """When the newest of the plugin's Python files was written, or None."""
+    folder = Path(__file__).resolve().parent
+    times = []
+    for name in PLUGIN_CODE:
+        with contextlib.suppress(OSError):
+            times.append(os.stat(folder / name).st_mtime)
+    return max(times, default=None)
+
+
+def keep_tracker_current():
+    """Have the tracker run, on this version of the plugin, while a calibration plays.
+
+    An update replaces the plugin's files and restarts nothing.  A tracker that
+    was running goes on with the code it started with, and one that an older
+    version had stopped stays stopped, both until the next login; what the
+    tracker does for the calibrated output would wait that long as well.  So
+    the status looks, and starts it again where it is behind.  That is
+    silent: the filter itself is not touched.  Returns whether it did.
+    """
+    try:
+        if not PROFILE.exists() or graph_kind() != "calibrator" or not service_active():
+            return False
+        running, started = tracker_state()
+        if running:
+            changed = plugin_code_changed_at()
+            # Whole seconds, as systemd gives them: within the same second it
+            # is taken for current, and never started twice for one update.
+            # A file dated ahead of the clock would look newer than every
+            # start, and have it restarted at each status until that day.
+            if started is None or changed is None or not started < math.floor(changed) <= time.time():
+                return False
+        else:
+            ensure_loudness_unit()
+        # Waited for, so that the status that follows finds it running.
+        run(["systemctl", "--user", "restart" if running else "start", LOUDNESS_SERVICE], check=False)
+        return True
+    except (subprocess.CalledProcessError, OSError, ValueError):
+        return False
+
+
 def dynamic_bass_controls(fit, volume_db):
     """Only attenuate the optional shelf. Older fits keep their static sound."""
     shelf = fit.get("bass_shelf") or {}
@@ -7235,6 +7291,7 @@ def dispatch(args, command):
     elif command == "devices-json":
         print(json.dumps(devices_payload()))
     elif command == "status-json":
+        keep_tracker_current()
         print(json.dumps(status_payload()))
     elif command == "status-cache-json":
         print(json.dumps(cached_status()))

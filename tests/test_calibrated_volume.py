@@ -10,12 +10,14 @@ unmuted, and while headphones play it is not the default output.
 
 import contextlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -36,6 +38,7 @@ def load(name, filename):
 helper = load("speaker_calibrate_volume", "speaker-calibrate.py")
 tracker_module = load("loudness_tracker_volume", "loudness-tracker.py")
 
+UNPATCHED_CODE_CHANGED_AT = helper.plugin_code_changed_at
 FILTER = helper.VIRTUAL_SINK
 SPEAKER = "alsa_output.pci-test.HiFi__Speaker__sink"
 HEADPHONES = "alsa_output.pci-test.HiFi__Headphones__sink"
@@ -808,6 +811,112 @@ class LeftAloneTests(FollowerTestCase):
         sound.unavailable.add(HEADPHONES)
         self.tracker.follow_volume()
         self.assertEqual(sound.default, FILTER)
+
+
+class UpdateTests(VolumeTestCase):
+    """An update replaces the plugin's files and restarts nothing."""
+
+    STARTED = 1_798_673_420
+
+    def setUp(self):
+        super().setUp()
+        self.asked = []
+        self.systemd = {"tuning": "active", "ActiveState": "active",
+                        "ExecMainStartTimestamp": f"@{self.STARTED}"}
+        self.changed = self.STARTED - 3600.0
+        self.patch("run", self.systemctl)
+        self.patch("graph_kind", lambda: "calibrator")
+        self.patch("plugin_code_changed_at", lambda: self.changed)
+        self.patch("ensure_loudness_unit", lambda: self.asked.append(("unit", helper.LOUDNESS_SERVICE)))
+
+    def systemctl(self, args, **options):
+        self.assertEqual(args[:2], ["systemctl", "--user"], args)
+        if args[2] == "is-active":
+            self.assertEqual(args[3], helper.SERVICE)
+            return subprocess.CompletedProcess(args, 0, self.systemd["tuning"] + "\n", "")
+        if args[2] == "show":
+            self.assertEqual(args[3], helper.LOUDNESS_SERVICE)
+            self.assertIn("--timestamp=unix", args)
+            return subprocess.CompletedProcess(args, 0, "".join(
+                f"{name}={self.systemd[name]}\n" for name in ("ActiveState", "ExecMainStartTimestamp")), "")
+        self.assertNotIn("--no-block", args, "the status that follows would find the tracker between two states")
+        self.asked.append((args[2], args[-1]))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def test_a_tracker_from_before_the_update_is_started_again(self):
+        self.changed = self.STARTED + 600.0
+        self.assertTrue(helper.keep_tracker_current())
+        self.assertEqual(self.asked, [("restart", helper.LOUDNESS_SERVICE)])
+
+    def test_a_tracker_started_after_the_update_is_left_alone(self):
+        for name, changed in (("an hour before", self.STARTED - 3600.0), ("in the same second", self.STARTED + 0.9)):
+            with self.subTest(name):
+                self.changed = changed
+                self.assertFalse(helper.keep_tracker_current())
+                self.assertEqual(self.asked, [])
+
+    def test_a_file_dated_ahead_of_the_clock_does_not_restart_it_at_every_status(self):
+        self.changed = time.time() + 86400.0
+        self.assertFalse(helper.keep_tracker_current())
+        self.assertEqual(self.asked, [])
+
+    def test_a_tracker_an_older_version_had_stopped_is_started(self):
+        for state in ("inactive", "failed"):
+            with self.subTest(state):
+                self.asked.clear()
+                self.systemd["ActiveState"] = state
+                self.assertTrue(helper.keep_tracker_current())
+                self.assertEqual(self.asked, [("unit", helper.LOUDNESS_SERVICE), ("start", helper.LOUDNESS_SERVICE)])
+
+    def test_nothing_is_started_where_no_calibration_plays(self):
+        self.changed = self.STARTED + 600.0
+        for tracker in ("active", "inactive"):
+            self.systemd["ActiveState"] = tracker
+            with self.subTest("the calibration is switched off completely", tracker=tracker):
+                self.systemd["tuning"] = "inactive"
+                self.assertFalse(helper.keep_tracker_current())
+                self.systemd["tuning"] = "active"
+            with self.subTest("the filter is somebody else's", tracker=tracker):
+                with mock.patch.object(helper, "graph_kind", lambda: "other"):
+                    self.assertFalse(helper.keep_tracker_current())
+            with self.subTest("there is no calibration", tracker=tracker):
+                with mock.patch.object(helper, "PROFILE", self.root / "none.json"):
+                    self.assertFalse(helper.keep_tracker_current())
+        self.assertEqual(self.asked, [])
+
+    def test_a_start_time_that_cannot_be_read_restarts_nothing(self):
+        self.changed = self.STARTED + 600.0
+        for stamp in ("", "n/a", "Thu 2026-12-31 00:38:39 CET", "@", "@-5", "@1e9", "@" + "9" * 13):
+            with self.subTest(stamp):
+                self.systemd["ExecMainStartTimestamp"] = stamp
+                self.assertFalse(helper.keep_tracker_current())
+        self.assertEqual(self.asked, [])
+
+    def test_a_systemd_that_does_not_answer_is_no_reason_to_fail_the_status(self):
+        def hangs(args, **options):
+            if options.get("check", True):
+                raise subprocess.CalledProcessError(helper.TIMED_OUT, args)
+            return subprocess.CompletedProcess(args, helper.TIMED_OUT, "", "")
+
+        self.patch("run", hangs)
+        self.assertFalse(helper.keep_tracker_current())
+
+    def test_the_newest_of_the_plugins_python_files_counts(self):
+        self.assertEqual(sorted(helper.PLUGIN_CODE), sorted(path.name for path in ROOT.glob("*.py")))
+        self.assertIn(helper.LOUDNESS_TRACKER, helper.PLUGIN_CODE)
+        patcher = mock.patch.object(helper, "plugin_code_changed_at", UNPATCHED_CODE_CHANGED_AT)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.assertEqual(helper.plugin_code_changed_at(), max(path.stat().st_mtime for path in ROOT.glob("*.py")))
+
+    def test_the_status_looks_before_it_answers(self):
+        order = []
+        self.patch("keep_tracker_current", lambda: order.append("tracker"))
+        self.patch("status_payload", lambda: order.append("status") or {})
+        with mock.patch.object(sys, "argv", ["speaker-calibrate.py", "status-json"]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            helper.main()
+        self.assertEqual(order, ["tracker", "status"])
 
 
 class PanelSourceTests(unittest.TestCase):
