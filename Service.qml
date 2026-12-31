@@ -102,6 +102,7 @@ Item {
     _stderr = ""
     _errorLine = ""
     _overflowed = false
+    killTimer.stop()
     // Keep mise/user-site packages from shadowing Arch's matched NumPy/SciPy
     // pair.  -s disables only the user site; /usr/lib Python packages remain.
     process.command = ["/usr/bin/env", "-u", "PYTHONHOME", "-u", "PYTHONPATH",
@@ -393,6 +394,15 @@ Item {
     if (rest.length) _errorLineRead(rest)
   }
 
+  // The panel starts with three reads, one after the other: the last known
+  // state, the devices, the status.  The status is also what keeps the volume
+  // follower on the version of the plugin that is installed, so it is asked
+  // for whether or not the two before it gave an answer.
+  function _continueStartup(ended) {
+    if (ended === "cache") Qt.callLater(root.refresh)
+    else if (ended === "devices") Qt.callLater(root.refreshStatus)
+  }
+
   // If the term did not land, insist.
   Timer {
     id: killTimer
@@ -437,12 +447,19 @@ Item {
     }
     onExited: function(exitCode) {
       root._finishError()
+      // It has ended.  Left running, the timer would end the next run in its place.
+      killTimer.stop()
       var raw = String(root._stdout || "").trim()
       var err = String(root._stderr || "").trim()
+      var ended = root.phase
+      // The last known state is only there to draw from sooner: without it
+      // the status that follows says the same, so its failure is not shown.
+      var shown = ended !== "cache"
       if (root._overflowed) {
-        root.error = "The helper produced more output than the panel will read."
+        if (shown) root.error = "The helper produced more output than the panel will read."
         root.message = ""
         root.phase = ""
+        root._continueStartup(ended)
         return
       }
       if (exitCode !== 0) {
@@ -458,9 +475,10 @@ Item {
             return
           }
         } catch (notJson) {}
-        root.error = err || raw || "Operation failed"
+        if (shown) root.error = err || raw || "Operation failed"
         root.message = ""
         root.phase = ""
+        root._continueStartup(ended)
         return
       }
       try {
@@ -679,7 +697,10 @@ Item {
           root.message = "Calibration stopped and removed from the output"
         }
       } catch (exception) {
-        root.error = "Invalid response from calibration helper"
+        if (shown) root.error = "Invalid response from calibration helper"
+        root.phase = ""
+        root._continueStartup(ended)
+        return
       }
       root.phase = ""
     }

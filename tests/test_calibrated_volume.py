@@ -1213,5 +1213,39 @@ class PanelSourceTests(unittest.TestCase):
 
 
 
+class ServiceSourceTests(unittest.TestCase):
+    """What the panel does with a command that has ended, as no test here can run it."""
+
+    def setUp(self):
+        self.source = (ROOT / "Service.qml").read_text()
+        start = self.source.index("    onExited: function(exitCode) {")
+        self.exited = self.source[start:self.source.index("\n    }\n", start)]
+
+    def test_the_status_is_asked_for_whatever_the_two_reads_before_it_gave(self):
+        # The status is what keeps the volume follower on the installed version.
+        chain = self.source[self.source.index("  function _continueStartup(ended) {"):]
+        chain = chain[:chain.index("\n  }\n")]
+        self.assertIn('if (ended === "cache") Qt.callLater(root.refresh)', chain)
+        self.assertIn('else if (ended === "devices") Qt.callLater(root.refreshStatus)', chain)
+        # Too much output, a failure, an answer that cannot be read.
+        self.assertEqual(self.exited.count("root._continueStartup(ended)"), 3)
+        for ending in ("if (root._overflowed) {", "if (shown) root.error = err || raw", "} catch (exception) {"):
+            after = self.exited[self.exited.index(ending):]
+            self.assertLess(after.index("root._continueStartup(ended)"), after.index("return"), ending)
+
+    def test_a_failure_of_the_last_known_state_is_not_put_on_the_screen(self):
+        self.assertIn('var shown = ended !== "cache"', self.exited)
+        self.assertEqual(self.exited.count("root.error = "), self.exited.count("if (shown) root.error = ") + 1,
+                         "only the failure that comes with an offer is shown without asking")
+
+    def test_the_timer_that_ends_a_run_does_not_outlive_it(self):
+        # Left running, it would end the next run in its place.
+        finished = self.exited.index("root._finishError()")
+        self.assertLess(finished, self.exited.index("killTimer.stop()"), "the last line can still start it")
+        self.assertLess(self.exited.index("killTimer.stop()"), self.exited.index("var raw"))
+        start = self.source[self.source.index("  function start(operation, arguments) {"):]
+        self.assertIn("killTimer.stop()", start[:start.index("process.running = true")])
+
+
 if __name__ == "__main__":
     unittest.main()
