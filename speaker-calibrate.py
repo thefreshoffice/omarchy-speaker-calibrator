@@ -39,6 +39,18 @@ from calibration_io import (  # noqa: E402
     write_atomic,
 )
 
+
+def parse_json(text):
+    """``json.loads``, with nesting too deep to read reported like any other damage.
+
+    Python gives up on such a document with a RecursionError, which no reader
+    of a state file expects: it would end every command, the status included.
+    """
+    try:
+        return json.loads(text)
+    except RecursionError as error:
+        raise ValueError("JSON nested too deeply to read") from error
+
 # The measurement and fitting code pulls in NumPy and SciPy, a fifth of a
 # second every time the process starts.  Reading the status, listing devices
 # and flipping any switch need none of it, and those are the calls the panel
@@ -327,7 +339,7 @@ WantedBy=graphical-session.target
 
 def plugin_version():
     try:
-        manifest = json.loads(
+        manifest = parse_json(
             # Root owns this when the plugin is installed system-wide, and it
             # sits next to this file either way.
             read_text_bounded(Path(__file__).resolve().parent / "manifest.json",
@@ -363,7 +375,7 @@ def run(args, *, check=True, capture=False, timeout=COMMAND_SECONDS):
 
 def pactl_json(kind):
     proc = run(["pactl", "-f", "json", "list", kind], capture=True)
-    return json.loads(proc.stdout)
+    return parse_json(proc.stdout)
 
 
 def harmonic_bass_status():
@@ -524,14 +536,27 @@ def keep_tracker_current():
 
 
 def dynamic_bass_controls(fit, volume_db):
-    """Only attenuate the optional shelf. Older fits keep their static sound."""
-    shelf = fit.get("bass_shelf") or {}
-    if not fit.get("bass_protection") or float(shelf.get("gain_db", 0)) <= 0:
+    """Only attenuate the optional shelf. Older fits keep their static sound.
+
+    So does a fit whose figures for it are not numbers within the range a
+    shared one is held to.  The tracker reads them on every volume change: a
+    zero to divide by would stop it there, and systemd would start it again
+    without end.
+    """
+    shelf, protection = fit.get("bass_shelf"), fit.get("bass_protection")
+    if not isinstance(shelf, dict) or not isinstance(protection, dict):
         return {}
-    start = fit["bass_protection"].get("taper_start_db", -3.0)
-    floor = fit["bass_protection"].get("taper_floor", 0.0)
+    try:
+        lift = float(shelf.get("gain_db", 0))
+        start = float(protection.get("taper_start_db", -3.0))
+        floor = float(protection.get("taper_floor", 0.0))
+    except (TypeError, ValueError):
+        return {}
+    # A figure that is not a number fails every one of these comparisons.
+    if not (0.0 < lift < math.inf and -9.0 <= start <= -1.0 and 0.0 <= floor <= 1.0):
+        return {}
     fraction = floor + (1.0 - floor) * min(1.0, max(0.0, float(volume_db) / start))
-    gain = round(float(shelf["gain_db"]) * fraction, 3)
+    gain = round(lift * fraction, 3)
     return {"bs_l:Gain": gain, "bs_r:Gain": gain}
 
 
@@ -1712,7 +1737,7 @@ def wait_for_sink(name, attempts=30):
 
 def _stored_compare_state():
     try:
-        state = json.loads(read_text_bounded(COMPARE_STATE) or '')
+        state = parse_json(read_text_bounded(COMPARE_STATE) or '')
     except (OSError, ValueError):
         state = {}
     return state if isinstance(state, dict) else {}
@@ -1748,7 +1773,7 @@ def transparent_controls(level_match_db=0.0):
 def profile_summary(path):
     """A short label for a saved profile, or None when there is none."""
     try:
-        profile = json.loads(read_text_bounded(path) or '')
+        profile = parse_json(read_text_bounded(path) or '')
     except (OSError, ValueError):
         return None
     return profile_summary_of(profile) if isinstance(profile, dict) else None
@@ -1794,7 +1819,7 @@ def tuning_node_id():
             except (KeyError, TypeError, ValueError):
                 break
     try:
-        nodes = json.loads(run(["pw-dump"], capture=True).stdout)
+        nodes = parse_json(run(["pw-dump"], capture=True).stdout)
     except (subprocess.CalledProcessError, ValueError, OSError):
         return None
     for node in nodes:
@@ -1809,7 +1834,7 @@ def tuning_node_id():
 def live_controls(node_id):
     """The running filter graph's controls by name."""
     try:
-        nodes = json.loads(run(["pw-dump", str(node_id)], capture=True).stdout)
+        nodes = parse_json(run(["pw-dump", str(node_id)], capture=True).stdout)
     except (subprocess.CalledProcessError, ValueError, OSError):
         return {}
     for node in nodes:
@@ -2863,6 +2888,13 @@ MIC_PROCESSING_PATTERN = re.compile(
 )
 MIC_PROCESSING_NOT_CAPTURE = re.compile(r"playback|speaker|headphone|hdmi", re.IGNORECASE)
 MIC_PROCESSING_STATE = DATA / "microphone-processing-restore.json"
+# A few switches of one sound card, each with its name and values.
+MIC_PROCESSING_RECORD_BYTES = 16384
+# A control's name as the mixer lists it: one short line.  A quote would end
+# the name inside the identifier amixer is given and start another field of
+# it, such as the number of a different control.
+MIXER_NAME = re.compile(r"[^'\x00-\x1f\x7f]{1,64}")
+MIXER_CARD = re.compile(r"[0-9]{1,3}")
 
 
 def source_alsa_card(mic_name):
@@ -2880,7 +2912,7 @@ def source_alsa_card(mic_name):
 
 def mixer_switch_values(card, name):
     """A boolean mixer control's values as amixer prints them ("on,on"), or None."""
-    if "'" in name:
+    if not MIXER_NAME.fullmatch(name):
         return None
     try:
         shown = run(["amixer", "-c", card, "cget", f"name='{name}'"],
@@ -2932,9 +2964,17 @@ def set_mixer_switch(card, name, values):
 
 
 def process_is_alive(pid):
+    """Whether the run that wrote a record is still there.
+
+    Only for a number that names one process.  Zero and the negative ones name
+    groups, and with the first process they are always there: a record that
+    held one would belong to a run that never ends, and never be put right.
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        return False
     try:
-        os.kill(int(pid), 0)
-    except (OSError, ValueError, TypeError, OverflowError):
+        os.kill(pid, 0)
+    except (OSError, OverflowError):
         return False
     return True
 
@@ -2947,7 +2987,7 @@ def restore_microphone_processing(*, own=False):
     is still alive belongs to that run.
     """
     try:
-        state = json.loads(read_text_bounded(MIC_PROCESSING_STATE) or "{}")
+        state = parse_json(read_text_bounded(MIC_PROCESSING_STATE, MIC_PROCESSING_RECORD_BYTES) or "{}")
     except (OSError, ValueError):
         return []
     if not isinstance(state, dict) or not state or (not own and process_is_alive(state.get("pid"))):
@@ -2962,15 +3002,18 @@ def restore_microphone_processing(*, own=False):
         if not isinstance(item, dict):
             continue
         name, values = item.get("name"), item.get("values")
-        if (not isinstance(name, str) or not MIC_PROCESSING_PATTERN.search(name)
+        # Held to what this helper writes, the name first: only a name the
+        # mixer could have listed is looked at any further, or given to amixer.
+        if (not isinstance(name, str) or not MIXER_NAME.fullmatch(name)
+                or not MIC_PROCESSING_PATTERN.search(name)
                 or MIC_PROCESSING_NOT_CAPTURE.search(name) or not name.lower().endswith("switch")
-                or not isinstance(values, str) or not re.fullmatch(r"(?:on|off)(?:,(?:on|off))*", values)
-                or not str(item.get("card")).isdigit()):
+                or not isinstance(values, str) or not re.fullmatch(r"(?:on|off)(?:,(?:on|off)){0,15}", values)
+                or not MIXER_CARD.fullmatch(str(item.get("card")))):
             continue
         # Card numbers can be reassigned after unplugging a USB microphone.
         if mic and card is None:
             continue
-        if set_mixer_switch(card or item["card"], name, values):
+        if set_mixer_switch(card or str(item["card"]), name, values):
             restored.append(item.get("name"))
     if len(restored) < len(switches):
         if own:
@@ -4294,7 +4337,7 @@ def microphone_comparison():
             raw = None
         if raw:
             try:
-                records[kind] = valid_microphone_record(json.loads(raw))
+                records[kind] = valid_microphone_record(parse_json(raw))
             except ValueError:
                 pass
     records = {kind: record for kind, record in records.items() if record}
@@ -4366,7 +4409,7 @@ def reanalyze_saved_capture(
     recording = DATA / "measurement.wav"
     if not PROPOSAL.exists():
         raise SystemExit("No saved capture and proposal are available to reanalyze.")
-    previous = json.loads(read_text_bounded(PROPOSAL) or '')
+    previous = parse_json(read_text_bounded(PROPOSAL) or '')
     sink = previous["speaker"]
     mic = previous["microphone"]
     channel = parse_channel_selection(
@@ -4465,10 +4508,19 @@ POSITIONS = ("center", "left", "right")
 
 def load_position_state():
     try:
-        state = json.loads(read_text_bounded(DATA / "positions.json") or "{}")
+        state = parse_json(read_text_bounded(DATA / "positions.json") or "{}")
     except (OSError, ValueError):
         return None
-    return state if isinstance(state, dict) and isinstance(state.get("measurements"), list) else None
+    # A session as measure_position writes it, or none: anything else ends
+    # the session instead of stopping the next position halfway.
+    if (not isinstance(state, dict) or not isinstance(state.get("token"), str)
+            or not isinstance(state.get("settings"), list)
+            or not isinstance(state.get("measurements"), list)
+            or not 1 <= len(state["measurements"]) < len(POSITIONS)
+            or not all(isinstance(item, dict) and "microphone_calibration" in item
+                       and isinstance(item.get("quality"), dict) for item in state["measurements"])):
+        return None
+    return state
 
 
 def position_session(token):
@@ -4630,7 +4682,7 @@ def calibrate_noninteractive(
 def install_proposal():
     if not PROPOSAL.exists():
         raise SystemExit("No measured proposal is available.")
-    profile = json.loads(read_text_bounded(PROPOSAL) or '')
+    profile = parse_json(read_text_bounded(PROPOSAL) or '')
     return install_now(profile)
 
 
@@ -4673,7 +4725,7 @@ def verification_matches(report, profile):
 def load_verification():
     """The stored verification, marked stale when the profile has moved on."""
     try:
-        report = json.loads(read_text_bounded(VERIFICATION) or '')
+        report = parse_json(read_text_bounded(VERIFICATION) or '')
     except (OSError, ValueError):
         return None
     if not isinstance(report, dict):
@@ -4937,7 +4989,7 @@ def finish_check(profile, report):
     """Only the first reliable check of a new install may restore its predecessor."""
     pending = DATA / "pending-comparison.json"
     try:
-        record = json.loads(read_text_bounded(pending) or "{}")
+        record = parse_json(read_text_bounded(pending) or "{}")
     except (OSError, ValueError):
         record = {}
     if (isinstance(record, dict) and record.get("candidate") == profile_identity(profile)
@@ -5165,7 +5217,7 @@ def archived_microphones():
         if not raw:
             continue
         try:
-            record = json.loads(raw)
+            record = parse_json(raw)
         except ValueError:
             continue
         found[kind] = {
@@ -6694,7 +6746,7 @@ def vendor_export_status():
 
 def vendor_trial_active():
     try:
-        marker = json.loads(read_text_bounded(VENDOR_TRIAL) or "")
+        marker = parse_json(read_text_bounded(VENDOR_TRIAL) or "")
     except (OSError, UnsafeFile, ValueError):
         return False
     return bool(marker) and (graph_kind() == "vendor-trial" or trial_sink_present())
@@ -6880,7 +6932,7 @@ def cached_status():
     a stale panel is better than a wrong one.
     """
     try:
-        payload = json.loads(read_text_bounded(STATUS_CACHE) or "")
+        payload = parse_json(read_text_bounded(STATUS_CACHE) or "")
     except (OSError, ValueError):
         return {}
     return payload if isinstance(payload, dict) and payload.get("service") else {}
