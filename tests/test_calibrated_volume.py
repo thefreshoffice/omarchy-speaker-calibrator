@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -960,6 +961,27 @@ class PanelSourceTests(unittest.TestCase):
         text = "\n".join(self.lines)
         self.assertNotIn("outputWarning", text)
         self.assertNotIn("outputFixable", text)
+
+    def test_what_is_typed_into_the_panel_has_a_length(self):
+        fields = [number for number, line in enumerate(self.lines)
+                  if line.strip().endswith("{") and line.strip().split(".")[-1].split()[0]
+                  in ("TextField", "TextInput", "TextEdit", "TextArea")]
+        self.assertTrue(fields)
+        for number in fields:
+            block = self.blocks_around(number + 1)[0]
+            self.assertRegex(block.get("maximumLength", ""), r"^\s*[1-9][0-9]{0,3}\s*$", self.lines[number].strip())
+
+    def test_what_the_helper_says_is_read_in_chunks_with_a_limit(self):
+        # A reader that splits lines itself holds a whole line before any
+        # limit applies to it; both streams are split here, after the limit.
+        service = (ROOT / "Service.qml").read_text()
+        markers = re.findall(r"splitMarker:\s*(\S+)", service)
+        self.assertEqual(markers, ['""', '""'])
+        self.assertEqual(len(re.findall(r"\bSplitParser\s*\{", service)), 2)
+        self.assertNotIn("StdioCollector", service)
+        for stream, reader in (("stdout", "_collect(chunk, false)"), ("stderr", "_collectError(chunk)")):
+            self.assertRegex(service, rf"{stream}: SplitParser \{{\s*splitMarker: \"\"\s*"
+                                      rf"onRead: function \(chunk\) \{{ root\.{re.escape(reader)} \}}")
 
 
 if __name__ == "__main__":

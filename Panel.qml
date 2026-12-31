@@ -2419,6 +2419,8 @@ Panel {
                   Layout.fillWidth: true
                   enabled: !service.busy
                   placeholderText: "Optional path to serial-number calibration .txt"
+                  // A path; the helper is given it as one argument.
+                  maximumLength: 1024
                   selectByMouse: true
                 }
               }

@@ -62,6 +62,8 @@ Item {
   readonly property int _maxOutput: 262144
   readonly property int _maxError: 8192
   property bool _overflowed: false
+  // The end of the error stream that is not a whole line yet.
+  property string _errorLine: ""
 
   // What the panel starts by itself: opening it, refreshing, remembering a
   // pick.  None of these is an answer to a failure, so none of them may take
@@ -98,6 +100,7 @@ Item {
       : operation === "share" ? "Sharing the calibration…" : "Working…"
     _stdout = ""
     _stderr = ""
+    _errorLine = ""
     _overflowed = false
     // Keep mise/user-site packages from shadowing Arch's matched NumPy/SciPy
     // pair.  -s disables only the user site; /usr/lib Python packages remain.
@@ -360,6 +363,36 @@ Item {
     else _stdout += chunk
   }
 
+  // The error stream carries the helper's progress lines between its
+  // messages, so it is taken apart into lines here.  It is read in chunks all
+  // the same: a reader that splits lines itself holds a whole line in memory
+  // before any limit applies to it, and a line need never end.
+  function _collectError(chunk) {
+    if (_overflowed) return
+    var lines = (_errorLine + chunk).split("\n")
+    var rest = lines.pop()
+    for (var i = 0; i < lines.length; i++) _errorLineRead(lines[i])
+    if (rest.length > _maxError) {
+      _errorLine = ""
+      _collect(rest, true)
+      return
+    }
+    _errorLine = rest
+  }
+
+  function _errorLineRead(line) {
+    if ((phase === "measure" || phase === "verify" || phase === "refine") && line.startsWith("progress "))
+      // Shown in the panel's heading, which the shell draws: no markup.
+      message = line.slice(9, 200).replace(/[<>&]/g, "")
+    else _collect(line + "\n", true)
+  }
+
+  function _finishError() {
+    var rest = _errorLine
+    _errorLine = ""
+    if (rest.length) _errorLineRead(rest)
+  }
+
   // If the term did not land, insist.
   Timer {
     id: killTimer
@@ -399,14 +432,11 @@ Item {
       onRead: function (chunk) { root._collect(chunk, false) }
     }
     stderr: SplitParser {
-      splitMarker: "\n"
-      onRead: function (line) {
-        if ((root.phase === "measure" || root.phase === "verify" || root.phase === "refine") && line.startsWith("progress "))
-          root.message = line.slice(9, 200)
-        else root._collect(line + "\n", true)
-      }
+      splitMarker: ""
+      onRead: function (chunk) { root._collectError(chunk) }
     }
     onExited: function(exitCode) {
+      root._finishError()
       var raw = String(root._stdout || "").trim()
       var err = String(root._stderr || "").trim()
       if (root._overflowed) {
