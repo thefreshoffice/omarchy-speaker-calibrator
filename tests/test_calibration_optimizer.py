@@ -1643,7 +1643,7 @@ class MicrophoneCandidateTests(unittest.TestCase):
         # HFP and HSP are mono and narrowband with gain control and noise
         # suppression inside the headset: a measurement through one describes
         # the headset, and the fit would correct the speakers to it.
-        for name in ("bluez_input.80:C3:BA:81:E7:90",
+        for name in ("bluez_input.12:34:56:AB:CD:EF",
                      "bluez_input.AA:BB:CC:DD:EE:FF.1"):
             self.assertFalse(speaker_calibrate.is_measurement_microphone(name), name)
 
@@ -1653,7 +1653,7 @@ class MicrophoneCandidateTests(unittest.TestCase):
 
     def test_the_speaker_side_already_had_this_rule(self):
         # The asymmetry was the bug: outputs were filtered, inputs were not.
-        self.assertFalse(speaker_calibrate.is_physical_sink("bluez_output.80_C3_BA_81_E7_90.1"))
+        self.assertFalse(speaker_calibrate.is_physical_sink("bluez_output.12_34_56_AB_CD_EF.1"))
         self.assertTrue(speaker_calibrate.is_physical_sink("alsa_output.pci-0000_00_1f.3.analog-stereo"))
 
     def test_monitor_and_spdif_outputs_are_not_the_laptop_s_speakers(self):
@@ -2225,7 +2225,7 @@ class SharedCalibrationTests(unittest.TestCase):
                 ran.assert_not_called()
         for name in ("alsa_output.pci-0000_00_1f.3.analog-stereo", "audio_effect.j413-convolver",
                      "alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Speaker__sink",
-                     "alsa_output.usb-Sennheiser_BTD_700_09B88CA972B269AB3C08-02.analog-stereo"):
+                     "alsa_output.usb-Sennheiser_BTD_700_0123456789ABCDEF0123-02.analog-stereo"):
             self.assertEqual(speaker_calibrate.checked_sink_name(name), name)
 
     def test_a_raw_device_behind_a_protected_sink_is_not_a_match(self):
@@ -2299,12 +2299,12 @@ class SharedCalibrationTests(unittest.TestCase):
 
     def test_the_export_carries_no_path_and_no_device_serial(self):
         profile = self.profile()
-        profile["microphone"]["name"] = "alsa_input.usb-Sennheiser_BTD_700_09B88CA972B269AB3C08-02.mono-fallback"
+        profile["microphone"]["name"] = "alsa_input.usb-Sennheiser_BTD_700_0123456789ABCDEF0123-02.mono-fallback"
         profile["measurement"] = {"microphone_calibration": {
             "path": "/home/someone/Documents/umik-7091234.txt", "points": 512, "kind": "frequency-response"}}
         self.install_active(profile)
         text = (self.downloads / speaker_calibrate.export_profile()["file"]).read_text()
-        for private in ("/home/", "someone", "7091234", "09B88CA972B269AB3C08"):
+        for private in ("/home/", "someone", "7091234", "0123456789ABCDEF0123"):
             self.assertNotIn(private, text)
         exported = json.loads(text)["profile"]
         self.assertEqual(exported["measurement"]["microphone_calibration"], {"points": 512, "kind": "frequency-response"})
