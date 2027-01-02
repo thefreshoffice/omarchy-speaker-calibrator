@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
+import contextlib
 import importlib.util
+import io
 import json
 import re
 import time
@@ -241,7 +243,7 @@ class CredentialTests(ClientTestCase):
         with mock.patch.object(speaker_calibrate, "gh_account", return_value="octo-tester"), \
              mock.patch.object(speaker_calibrate, "run_bounded", return_value=(1, "", said)):
             with self.assertRaises(SystemExit) as stop:
-                speaker_calibrate.share_upload("octo-tester")
+                speaker_calibrate.share_upload("octo-tester", speaker_calibrate.share_submission())
         self.assertIn("did not accept", str(stop.exception))
         self.assertNotIn(self.TOKEN, str(stop.exception))
         self.assertNotIn("A1b2C3d4", str(stop.exception))
@@ -256,7 +258,7 @@ class CredentialTests(ClientTestCase):
              mock.patch.object(speaker_calibrate, "public_profile", return_value=tainted), \
              mock.patch.object(speaker_calibrate, "run_bounded") as ran:
             with self.assertRaisesRegex(SystemExit, "shaped like a credential"):
-                speaker_calibrate.share_upload("octo-tester")
+                speaker_calibrate.share_upload("octo-tester", speaker_calibrate.share_submission())
         ran.assert_not_called()
 
 
@@ -421,8 +423,8 @@ class ShareTests(ClientTestCase):
         created = (0, f"https://github.com/{share.REGISTRY_REPOSITORY}/issues/12\n", "")
         with mock.patch.object(speaker_calibrate, "gh_account", return_value="octo-tester"), \
              mock.patch.object(speaker_calibrate, "run_bounded", return_value=created) as ran:
-            result = speaker_calibrate.share_upload("octo-tester")
-            again = speaker_calibrate.share_upload("octo-tester")
+            result = speaker_calibrate.share_upload("octo-tester", speaker_calibrate.share_submission())
+            again = speaker_calibrate.share_upload("octo-tester", speaker_calibrate.share_submission())
         self.assertEqual(ran.call_count, 1)                                     # the second press uploads nothing
         command = ran.call_args.args[0]
         self.assertEqual(command[:3], ["/usr/bin/gh", "issue", "create"])
@@ -445,7 +447,7 @@ class ShareTests(ClientTestCase):
         created = (0, f"https://github.com/{share.REGISTRY_REPOSITORY}/issues/12\n", "")
         with mock.patch.object(speaker_calibrate, "gh_account", return_value="octo-tester"), \
              mock.patch.object(speaker_calibrate, "run_bounded", return_value=created):
-            result = speaker_calibrate.share_upload("octo-tester")
+            result = speaker_calibrate.share_upload("octo-tester", speaker_calibrate.share_submission())
         state = speaker_calibrate.registry_state()
         self.assertEqual(state["upload_sources"], {result["id"]: profile["library_id"]})
         self.assertEqual(speaker_calibrate.uploads_listed(state), [result["id"]])     # still listed: not offered
@@ -463,7 +465,7 @@ class ShareTests(ClientTestCase):
             with mock.patch.object(speaker_calibrate, "gh_account", return_value="octo-tester"), \
                  mock.patch.object(speaker_calibrate, "run_bounded", return_value=done):
                 with self.assertRaisesRegex(SystemExit, "did not accept"):
-                    speaker_calibrate.share_upload("octo-tester")
+                    speaker_calibrate.share_upload("octo-tester", speaker_calibrate.share_submission())
         self.assertEqual(speaker_calibrate.registry_state()["uploads"], {})
 
     def test_without_the_tool_it_says_so_and_runs_nothing(self):
@@ -471,13 +473,13 @@ class ShareTests(ClientTestCase):
         with mock.patch.object(speaker_calibrate, "gh_account", return_value=None), \
              mock.patch.object(speaker_calibrate, "run_bounded") as ran:
             with self.assertRaisesRegex(SystemExit, "browser"):
-                speaker_calibrate.share_upload("octo-tester")
+                speaker_calibrate.share_upload("octo-tester", speaker_calibrate.share_submission())
         ran.assert_not_called()
 
     def test_the_browser_way_puts_it_on_the_clipboard_and_names_the_form(self):
         self.install()
         with mock.patch.object(speaker_calibrate.subprocess, "run") as ran:
-            result = speaker_calibrate.share_for_browser()
+            result = speaker_calibrate.share_for_browser(speaker_calibrate.share_submission())
         self.assertEqual(ran.call_args.args[0], ["/usr/bin/wl-copy"])
         self.assertTrue(ran.call_args.kwargs["input"].startswith(share.SUBMISSION_PREFIX))
         self.assertTrue(result["url"].startswith(f"https://github.com/{share.REGISTRY_REPOSITORY}/issues/new?template=profile.yml&title="))
@@ -492,7 +494,7 @@ class ShareTests(ClientTestCase):
                 asked = speaker_calibrate.share_press()
                 self.assertEqual((asked["state"], asked["account"]), ("confirm", "octo-tester"))
                 ran.assert_not_called()                              # asked, nothing sent
-                shared_now = speaker_calibrate.share_press(True, "octo-tester")
+                shared_now = speaker_calibrate.share_press(True, "octo-tester", asked["digest"])
                 self.assertEqual(shared_now["state"], "uploaded")
                 again = speaker_calibrate.share_press()
                 self.assertEqual((again["state"], again["url"]), ("uploaded", shared_now["url"]))
@@ -503,12 +505,169 @@ class ShareTests(ClientTestCase):
         with mock.patch.object(speaker_calibrate, "gh_account", return_value="work-account"), \
              mock.patch.object(speaker_calibrate, "run_bounded") as ran, \
              mock.patch.object(speaker_calibrate, "share_for_browser") as browser:
+            digest = speaker_calibrate.share_submission()["digest"]
             for agreed in ("octo-tester", None):
-                asked = speaker_calibrate.share_press(True, agreed)
+                asked = speaker_calibrate.share_press(True, agreed, digest)
                 self.assertEqual((asked["state"], asked["account"]), ("confirm", "work-account"))
+                self.assertNotIn("message", asked)       # the button names the other account; the content is the same
             with self.assertRaisesRegex(SystemExit, "now work-account"):
-                speaker_calibrate.share_upload("octo-tester")
+                speaker_calibrate.share_upload("octo-tester", speaker_calibrate.share_submission())
         ran.assert_not_called()
+        browser.assert_not_called()
+
+    def test_consent_is_to_one_content_and_never_publishes_another(self):
+        """What marketplace review 20362 found: the calibration changes between the question and the yes."""
+        created = (0, f"https://github.com/{share.REGISTRY_REPOSITORY}/issues/7\n", "")
+        helper = speaker_calibrate
+
+        def another_calibration():
+            self.install(created="2026-10-01T09:00:00+00:00")
+
+        def another_setting():                         # relevel: the same timestamp, other filters' gain
+            profile = helper.load_profile(helper.PROFILE)
+            profile.update(bass="normal" if profile.get("bass") == "full" else "full")
+            helper.PROFILE.write_text(json.dumps(profile))
+
+        def a_check():                                 # the same calibration, now with a check that travels
+            profile = helper.load_profile(helper.PROFILE)
+            report = dict(VERIFIED, profile_created_at=profile["created_at"],
+                          profile_bass=profile.get("bass", "normal"),
+                          profile_loudness=profile.get("loudness", "protected"))
+            helper.VERIFICATION.write_text(json.dumps(report))
+            helper.VERIFICATION.chmod(0o600)
+
+        for account, change in (("octo-tester", another_calibration), ("octo-tester", another_setting),
+                                ("octo-tester", a_check), (None, another_calibration), (None, a_check)):
+            with self.subTest(account=account, change=change.__name__):
+                helper.VERIFICATION.unlink(missing_ok=True)
+                helper.REGISTRY_STATE.unlink(missing_ok=True)
+                self.install()
+                with mock.patch.object(helper, "gh_account", return_value=account), \
+                     mock.patch.object(helper, "run_bounded", return_value=created) as ran, \
+                     mock.patch.object(helper.subprocess, "run") as copied:
+                    asked = helper.share_press()
+                    self.assertEqual(asked["state"], "confirm")
+                    self.assertRegex(asked["digest"], r"\A[0-9a-f]{64}\Z")
+                    self.assertNotIn("message", asked)
+                    shown = helper.public_profile()[0]
+                    change()
+                    playing = helper.public_profile()[0]
+                    self.assertNotEqual(playing, shown)
+                    again = helper.share_press(True, account, asked["digest"])
+                    # Nothing went anywhere: not to GitHub, not to the clipboard, not into the record.
+                    ran.assert_not_called()
+                    copied.assert_not_called()
+                    self.assertEqual(helper.registry_state().get("uploads", {}), {})
+                    # The question is put again, about what is playing now, and says why.
+                    self.assertEqual(again["state"], "confirm")
+                    self.assertNotEqual(again["digest"], asked["digest"])
+                    self.assertEqual(again["digest"], helper.share_submission()["digest"])
+                    self.assertIn("changed after you were asked", again["message"])
+                    # Agreeing to that one shares that one.
+                    done = helper.share_press(True, account, again["digest"])
+                    sent = ran.call_args.kwargs["input_text"] if account else copied.call_args.kwargs["input"]
+                    self.assertEqual(done["state"], "uploaded" if account else "browser")
+                    self.assertEqual(share.decode_submission(sent), playing)
+
+    def test_a_yes_that_does_not_name_the_content_sends_nothing(self):
+        self.install()
+        with mock.patch.object(speaker_calibrate, "gh_account", return_value="octo-tester"), \
+             mock.patch.object(speaker_calibrate, "run_bounded") as ran, \
+             mock.patch.object(speaker_calibrate.subprocess, "run") as copied:
+            digest = speaker_calibrate.share_press()["digest"]
+            for named in (None, "", digest[:-1], digest + "0", digest + "\n", digest.upper() + "Z", "0" * 64,
+                          "f" * 64, 7, True, [digest], {"digest": digest}):
+                asked = speaker_calibrate.share_press(True, "octo-tester", named)
+                self.assertEqual((asked["state"], asked["digest"]), ("confirm", digest), named)
+        ran.assert_not_called()
+        copied.assert_not_called()
+
+    def test_what_was_agreed_to_goes_out_whatever_starts_playing_meanwhile(self):
+        """One reading per press: a calibration that arrives while GitHub is being asked is not the one sent."""
+        helper = speaker_calibrate
+        created = (0, f"https://github.com/{share.REGISTRY_REPOSITORY}/issues/8\n", "")
+        for account in ("octo-tester", None):
+            with self.subTest(account=account):
+                helper.REGISTRY_STATE.unlink(missing_ok=True)
+                first = shared()["profile"]
+                helper.library_add(first)
+                helper.PROFILE.write_text(json.dumps(first))
+                helper.PROFILE.chmod(0o600)
+                agreed = helper.share_submission()
+
+                def asked_of_github():
+                    self.install(created="2026-10-01T09:00:00+00:00")       # another one plays from here on
+                    return account
+
+                with mock.patch.object(helper, "gh_account", side_effect=asked_of_github), \
+                     mock.patch.object(helper, "run_bounded", return_value=created) as ran, \
+                     mock.patch.object(helper.subprocess, "run") as copied:
+                    done = helper.share_press(True, account, agreed["digest"])
+                self.assertNotEqual(helper.share_submission()["digest"], agreed["digest"])    # it did change
+                self.assertEqual(done["id"], agreed["id"])
+                if account:
+                    command = ran.call_args.args[0]
+                    self.assertEqual(command[command.index("--title") + 1], agreed["title"])
+                    self.assertEqual(share.decode_submission(ran.call_args.kwargs["input_text"]), agreed["public"])
+                    state = helper.registry_state()
+                    self.assertEqual(state["uploads"], {agreed["id"]: done["url"]})
+                    self.assertEqual(state["upload_sources"], {agreed["id"]: first["library_id"]})
+                else:
+                    ran.assert_not_called()
+                    self.assertEqual(copied.call_args.kwargs["input"], agreed["text"])
+                    self.assertIn("title=Calibration+for+SLIMBOOK+Executive-14-UC2", done["url"])
+
+    def test_the_digest_names_every_byte_that_is_published(self):
+        self.install()
+        found = speaker_calibrate.share_submission()
+        self.assertEqual(found["title"], "Calibration for SLIMBOOK Executive-14-UC2 (calibrated measuring microphone)")
+        self.assertEqual(share.decode_submission(found["text"]), found["public"])
+        self.assertEqual(found["digest"], speaker_calibrate.share_digest(found["public"], found["text"]))
+        self.assertEqual(found["digest"], speaker_calibrate.share_submission()["digest"])       # the same twice
+        # The machine's details are in what is published, so they are in its name.
+        other = dict(found["public"], hardware=dict(found["public"]["hardware"], label="ACME Other-1"))
+        self.assertNotEqual(speaker_calibrate.share_digest(other, found["text"]), found["digest"])
+        self.assertNotEqual(speaker_calibrate.share_digest(found["public"], found["text"] + "A"), found["digest"])
+
+    def test_the_status_names_the_content_a_share_would_be_of(self):
+        self.assertIsNone(speaker_calibrate.status_registry()["share_digest"])       # nothing playing
+        self.install()
+        with mock.patch.object(speaker_calibrate, "gh_account", return_value="octo-tester"):
+            asked = speaker_calibrate.share_press()
+            self.assertEqual(speaker_calibrate.share_status()["digest"], asked["digest"])
+        self.assertEqual(speaker_calibrate.status_registry()["share_digest"], asked["digest"])
+        self.install(created="2026-10-01T09:00:00+00:00")
+        self.assertNotEqual(speaker_calibrate.status_registry()["share_digest"], asked["digest"])
+
+    def test_the_panel_hands_back_what_it_was_asked_about_and_drops_a_question_about_anything_else(self):
+        service = (Path(speaker_calibrate.__file__).parent / "Service.qml").read_text()
+        press = service[service.index("function share(confirmed)"):service.index("function declineShare()")]
+        self.assertIn('var digest = shareStatus ? String(shareStatus.digest || "") : ""', press)
+        self.assertIn('confirmed && account !== "" ? ["--account", account] : []', press)
+        self.assertIn('confirmed && digest !== "" ? ["--digest", digest] : []', press)
+        polled = service[service.index('if (root.phase === "status") {'):service.index("root.setProposal(statusPayload.proposal")]
+        self.assertIn('String(root.shareStatus.digest || "") !== String((statusPayload.registry || {}).share_digest || "")',
+                      polled)
+        panel = (Path(speaker_calibrate.__file__).parent / "Panel.qml").read_text()
+        self.assertEqual((panel + service).count("share-json"), 1)            # the one way the panel shares
+
+    def test_the_command_line_shares_only_through_the_press(self):
+        answered = []
+        with mock.patch.object(speaker_calibrate, "share_press",
+                               side_effect=lambda *given: answered.append(given) or {}), \
+             mock.patch.object(speaker_calibrate, "share_upload") as upload, \
+             mock.patch.object(speaker_calibrate, "share_for_browser") as browser:
+            for argv in (["share-json"], ["share-json", "--confirmed", "--account", "octo-tester", "--digest", "ab" * 32]):
+                with mock.patch.object(sys, "argv", ["speaker-calibrate.py"] + argv), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    speaker_calibrate.main()
+            for gone in (["share-upload-json", "--account", "octo-tester"], ["share-browser-json"]):
+                with mock.patch.object(sys, "argv", ["speaker-calibrate.py"] + gone), \
+                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+                    speaker_calibrate.main()
+                self.assertEqual(stop.exception.code, 2)                    # no such command
+        self.assertEqual(answered, [(False, None, None), (True, "octo-tester", "ab" * 32)])
+        upload.assert_not_called()
         browser.assert_not_called()
 
     def test_an_answer_that_is_no_account_name_counts_as_signed_out(self):
@@ -521,9 +680,10 @@ class ShareTests(ClientTestCase):
         self.install()
         with mock.patch.object(speaker_calibrate, "gh_account", return_value=None), \
              mock.patch.object(speaker_calibrate.subprocess, "run") as ran:
-            self.assertEqual(speaker_calibrate.share_press()["one_press"], False)
+            asked = speaker_calibrate.share_press()
+            self.assertEqual(asked["one_press"], False)
             ran.assert_not_called()
-            pressed = speaker_calibrate.share_press(confirmed=True)
+            pressed = speaker_calibrate.share_press(True, None, asked["digest"])
         self.assertEqual(pressed["state"], "browser")
         self.assertEqual(ran.call_args.args[0], ["/usr/bin/wl-copy"])
 
