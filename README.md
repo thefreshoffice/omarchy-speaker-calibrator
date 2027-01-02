@@ -661,7 +661,11 @@ names from its own repositories, once you approve that there.
   everyone** and then agree. Every time, it first names the GitHub account that
   is signed in on this computer, under which the calibration is stored
   publicly, and sends nothing until you agree to that account; if another one
-  is signed in by then, it asks again. It sends: the filters, the
+  is signed in by then, it asks again. Agreeing is also to that exact
+  content: if what would be published is no longer what you were asked about
+  (another calibration is playing, a check was run, the bass or gain setting
+  was switched), nothing is sent, and sharing asks again about what is
+  playing then. It sends: the filters, the
   measured and corrected curves, how the measurement went, your machine's model
   as its firmware names it (vendor, product, SKU, board), and the name PipeWire
   gives the laptop's own speakers, which is their place on the board (for

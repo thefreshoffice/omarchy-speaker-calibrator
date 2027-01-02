@@ -148,7 +148,10 @@ Panel {
     root.threePositions = false
     service.refresh()
     // A question Share asked the last time the panel was open is not still being asked.
-    if (service.shareStatus !== null && service.shareStatus.state === "confirm") service.shareStatus = null
+    if (service.shareStatus !== null && service.shareStatus.state === "confirm") {
+      service.shareStatus = null
+      service.shareNote = ""
+    }
     root.shareFromStep = false
   }
   function close() { root.controller.hide() }

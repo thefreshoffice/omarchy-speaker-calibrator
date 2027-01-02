@@ -5660,15 +5660,23 @@ def registry_load(identifier):
     return adopt_shared_payload(payload, f"{identifier}{SHARE_SUFFIX}", registry=identifier)
 
 
-def public_profile():
-    """What Share would upload for the calibration that is playing: (payload, identifier, text)."""
-    payload, _, _ = shared_payload()
+def public_profile(profile=None):
+    """What Share would upload for the calibration that is playing: (payload, identifier, text).
+
+    The profile is read once, here or by the caller, so the measurements and
+    the check that travels with them are of one and the same calibration.
+    """
+    if profile is None:
+        profile = load_profile(PROFILE)
+    if profile is None:
+        raise SystemExit("No calibration is installed, so there is nothing to share.")
+    payload, _, _ = shared_payload(profile)
     verification = None
     try:
         checked = json.loads(read_text_bounded(VERIFICATION, 1 << 20, missing_ok=True) or "null")
     except (OSError, ValueError, RecursionError):
         checked = None
-    if isinstance(checked, dict) and verification_matches(checked, load_profile(PROFILE)):
+    if isinstance(checked, dict) and verification_matches(checked, profile):
         verification = checked
     try:
         public = share.public_payload(payload, verification)
@@ -5817,13 +5825,43 @@ def gh_account():
     return login if returncode == 0 and GH_LOGIN.fullmatch(login) else None
 
 
+SHARE_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def share_title(public):
+    return f"Calibration for {public['hardware']['label']} ({public['public']['microphone_kind']})"
+
+
+def share_digest(public, text):
+    """A name for exactly what sharing publishes: the title and the profile, to the byte."""
+    return hashlib.sha256((share_title(public) + "\n" + text).encode("utf-8")).hexdigest()
+
+
+def share_submission():
+    """The calibration that is playing as it would be published, read once.
+
+    Everything a share does after this (asking, holding the answer to what
+    was asked, sending, remembering) works from this one reading.  The profile
+    on disk is not looked at again, so another calibration that starts playing
+    meanwhile changes nothing about what goes out.
+    """
+    profile = load_profile(PROFILE)
+    if profile is None:
+        raise SystemExit("No calibration is installed, so there is nothing to share.")
+    public, identifier, text = public_profile(profile)
+    source = profile.get("library_id")
+    return {"public": public, "id": identifier, "text": text, "title": share_title(public),
+            "digest": share_digest(public, text),
+            "source": source if isinstance(source, str) and LIBRARY_ID.fullmatch(source) else None}
+
+
 def share_status():
     """What Share can do here, and what it would send; asks nobody anything."""
     public, identifier, text = public_profile()
     state = registry_state()
     account = gh_account()
     return {
-        "id": identifier, "name": public["name"], "bytes": len(text),
+        "id": identifier, "digest": share_digest(public, text), "name": public["name"], "bytes": len(text),
         "microphone_kind": public["public"]["microphone_kind"],
         "checked": (public["public"].get("verification") or {}).get("verdict"),
         "score": share.objective_score(public),
@@ -5833,15 +5871,17 @@ def share_status():
     }
 
 
-def share_upload(account):
-    """Submit the calibration that is playing to the registry through the user's own GitHub sign-in.
+def share_upload(account, submission):
+    """Submit a calibration to the registry through the user's own GitHub sign-in.
 
-    ``account`` is the one the user agreed to publish under; when another is
-    signed in by now, nothing is sent.
+    ``submission`` is the one reading of the calibration the user was asked
+    about (``share_submission``): that is what is sent, whatever is playing by
+    now.  ``account`` is the one the user agreed to publish under; when
+    another is signed in by now, nothing is sent.
     The `gh` tool does the signing in and holds the token; this process never
     sees it.  The profile goes to it on standard input.
     """
-    public, identifier, text = public_profile()
+    public, identifier, text = submission["public"], submission["id"], submission["text"]
     state = registry_state()
     if identifier in state.get("uploads", {}):
         return {"url": state["uploads"][identifier], "id": identifier,
@@ -5861,7 +5901,7 @@ def share_upload(account):
         # The host is part of the repository's name here, so no setting of the tool's can send it elsewhere.
         returncode, stdout, stderr = run_bounded(
             [GH, "issue", "create", "--repo", f"github.com/{share.REGISTRY_REPOSITORY}",
-             "--title", f"Calibration for {public['hardware']['label']} ({public['public']['microphone_kind']})",
+             "--title", submission["title"],
              "--body-file", "-"],
             input_text=body, env=gh_environment())
     except ToolFailed as error:
@@ -5873,55 +5913,69 @@ def share_upload(account):
     uploads = dict(list(state.get("uploads", {}).items())[-19:])
     uploads[identifier] = found.group(0)
     sources = {key: value for key, value in state.get("upload_sources", {}).items() if key in uploads}
-    source = (load_profile(PROFILE) or {}).get("library_id")
-    if isinstance(source, str) and LIBRARY_ID.fullmatch(source):
-        sources[identifier] = source
+    if submission["source"]:
+        sources[identifier] = submission["source"]
     write_registry_state(uploads=uploads, upload_sources=sources)
     return {"url": found.group(0), "id": identifier,
             "message": "Shared. It is checked and published within a minute or two; the link shows how it went."}
 
 
-def share_press(confirmed=False, account=None):
+def share_press(confirmed=False, account=None, digest=None):
     """Everything the Share button does, decided on the press and never before it.
 
     The first press answers with what would be sent and under which GitHub
-    account, and sends nothing; only agreeing to exactly that shares.  It asks
-    for every calibration, because each one is published for good and the
-    signed-in account can have changed since the last.  With the GitHub tool signed in that is an upload,
-    otherwise the profile goes to the clipboard for the registry's form.  Even
-    asking the tool whether it is signed in reaches GitHub, which is why none
-    of this runs when the panel merely opens.
+    account, and sends nothing; only agreeing to exactly that shares.  The
+    answer names the content by its digest, and agreeing hands that digest
+    back with the account: when either is no longer what this press finds,
+    nothing is sent and the question is put again, about what it finds now.
+    The calibration is read once per press, and what was compared is what goes
+    out.  It asks for every calibration, because each one is published for
+    good and the signed-in account can have changed since the last.  With the
+    GitHub tool signed in that is an upload, otherwise the profile goes to the
+    clipboard for the registry's form.  Even asking the tool whether it is
+    signed in reaches GitHub, which is why none of this runs when the panel
+    merely opens.
     """
-    public, identifier, _ = public_profile()
+    submission = share_submission()
+    public, identifier = submission["public"], submission["id"]
     state = registry_state()
     if identifier in state.get("uploads", {}):
         return {"state": "uploaded", "url": state["uploads"][identifier], "id": identifier,
                 "message": "This calibration is already shared."}
     current = gh_account()
     one_press = current is not None
-    if not confirmed or (account or None) != current:
-        return {"state": "confirm", "one_press": one_press, "account": current, "id": identifier, "name": public["name"],
-                "score": share.objective_score(public), "words": share.score_words(public),
-                "band": share.score_band(share.objective_score(public)),
-                "checked": (public["public"].get("verification") or {}).get("verdict")}
+    same_account = (account or None) == current
+    same_content = isinstance(digest, str) and SHARE_DIGEST.fullmatch(digest) is not None \
+        and digest == submission["digest"]
+    if not confirmed or not same_account or not same_content:
+        question = {"state": "confirm", "one_press": one_press, "account": current, "id": identifier,
+                    "digest": submission["digest"], "name": public["name"],
+                    "score": share.objective_score(public), "words": share.score_words(public),
+                    "band": share.score_band(share.objective_score(public)),
+                    "checked": (public["public"].get("verification") or {}).get("verdict")}
+        if confirmed and same_account:
+            question["message"] = ("The calibration changed after you were asked, so nothing was sent. "
+                                   "Agree again to share it as it is now.")
+        return question
     if one_press:
-        return {"state": "uploaded", **share_upload(current)}
-    return {"state": "browser", **share_for_browser()}
+        return {"state": "uploaded", **share_upload(current, submission)}
+    return {"state": "browser", **share_for_browser(submission)}
 
 
-def share_for_browser():
-    """The browser way: the profile on the clipboard and the address of the form to paste it into."""
+def share_for_browser(submission):
+    """The browser way: the profile on the clipboard and the address of the form to paste it into.
+
+    ``submission`` is the reading the user agreed to, as for an upload.
+    """
     import urllib.parse
-    public, identifier, text = public_profile()
     try:
-        subprocess.run(["/usr/bin/wl-copy"], input=text, text=True, timeout=10, check=True,
+        subprocess.run(["/usr/bin/wl-copy"], input=submission["text"], text=True, timeout=10, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         raise SystemExit("The profile could not be put on the clipboard.")
-    title = f"Calibration for {public['hardware']['label']} ({public['public']['microphone_kind']})"
-    return {"id": identifier,
+    return {"id": submission["id"],
             "url": f"https://github.com/{share.REGISTRY_REPOSITORY}/issues/new?"
-                   + urllib.parse.urlencode({"template": "profile.yml", "title": title}),
+                   + urllib.parse.urlencode({"template": "profile.yml", "title": submission["title"]}),
             "message": "The profile is on the clipboard. Paste it into the form that opens, and submit."}
 
 
@@ -6030,9 +6084,10 @@ def export_profile():
     }
 
 
-def shared_payload():
+def shared_payload(profile=None):
     """The calibration that is playing as a shared document: (payload, name, slug)."""
-    profile = load_profile(PROFILE)
+    if profile is None:
+        profile = load_profile(PROFILE)
     if profile is None:
         raise SystemExit("No calibration is installed, so there is nothing to share.")
     hardware = hardware_id()
@@ -7078,10 +7133,15 @@ def status_registry():
         found = registry_cached()
     except Exception:            # the status must never fail over a cache file
         return {"consent": None, "profiles": []}
-    found.update(shared_url=None, share_score=None, share_band=None, share_checked=None, share_replaces=False)
+    found.update(shared_url=None, share_score=None, share_band=None, share_checked=None, share_replaces=False,
+                 share_digest=None)
     try:
-        if load_profile(PROFILE) is not None:
-            public, identifier, _ = public_profile()
+        profile = load_profile(PROFILE)
+        if profile is not None:
+            public, identifier, text = public_profile(profile)
+            # Which content a share would be of right now: a question the panel
+            # still shows about another content is no longer being asked.
+            found["share_digest"] = share_digest(public, text)
             found["shared_url"] = (found.get("uploads") or {}).get(identifier)
             found["share_score"] = share.objective_score(public)
             found["share_band"] = share.score_band(found["share_score"])
@@ -7362,10 +7422,8 @@ def main():
     pressed = sub.add_parser("share-json", help="what the panel's Share button does")
     pressed.add_argument("--confirmed", action="store_true", help="what it sends has been shown and agreed to")
     pressed.add_argument("--account", help="the GitHub account that was shown and agreed to")
+    pressed.add_argument("--digest", help="the digest of the content that was shown and agreed to")
     sub.add_parser("share-status-json", help="what sharing the playing calibration would send, and how")
-    upload = sub.add_parser("share-upload-json", help="share the playing calibration through the signed-in GitHub tool")
-    upload.add_argument("--account", required=True, help="the GitHub account you agree to publish it under")
-    sub.add_parser("share-browser-json", help="put the profile on the clipboard and name the form to paste it into")
     remember = sub.add_parser("remember-selection-json",
                               help="keep the speaker and microphone picked by hand across restarts")
     remember.add_argument("--sink")
@@ -7466,13 +7524,9 @@ def dispatch(args, command):
     elif command == "registry-load-json":
         print(json.dumps(registry_load(args.id)))
     elif command == "share-json":
-        print(json.dumps(share_press(args.confirmed, args.account)))
+        print(json.dumps(share_press(args.confirmed, args.account, args.digest)))
     elif command == "share-status-json":
         print(json.dumps(share_status()))
-    elif command == "share-upload-json":
-        print(json.dumps(share_upload(args.account)))
-    elif command == "share-browser-json":
-        print(json.dumps(share_for_browser()))
     elif command == "remember-selection-json":
         print(json.dumps(remember_selection(args.sink, args.mic, args.channel)))
     elif command == "devices-json":

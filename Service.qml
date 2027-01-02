@@ -46,6 +46,7 @@ Item {
   property var registry: ({ consent: null, profiles: [] })
   // What the last press on Share answered: { state: "confirm" | "uploaded" | "browser", ... }.
   // Nothing about sharing is asked of anyone before a press, the GitHub tool's sign-in included.
+  // A question ("confirm") names the account and, by its digest, the exact content it is about.
   property var shareStatus: null
   property string shareNote: ""
   // Which calibration that answer describes; another one playing makes it stale.
@@ -213,10 +214,13 @@ Item {
   function share(confirmed) {
     if (confirmed && Date.now() - shareAskedAt < 1000) return
     shareUploading = confirmed === true
-    // Agreeing is to the account that was shown, so it goes along and is held to it.
+    // Agreeing is to the account and to the content that were shown, so both go
+    // along and the helper holds the share to them: anything else by then is not sent.
     var account = shareStatus ? String(shareStatus.account || "") : ""
+    var digest = shareStatus ? String(shareStatus.digest || "") : ""
     start("share", ["share-json"].concat(confirmed ? ["--confirmed"] : [],
-                                         confirmed && account !== "" ? ["--account", account] : []))
+                                         confirmed && account !== "" ? ["--account", account] : [],
+                                         confirmed && digest !== "" ? ["--digest", digest] : []))
   }
   function declineShare() {
     if (busy) return
@@ -543,6 +547,14 @@ Item {
             root.shareStatus = null
             root.shareNote = ""
           }
+          // A question is about one exact content.  Once a share would be of
+          // another (a calibration loaded, a check run, a setting switched,
+          // here or anywhere else), it is no longer being asked.
+          if (root.shareStatus && root.shareStatus.state === "confirm"
+              && String(root.shareStatus.digest || "") !== String((statusPayload.registry || {}).share_digest || "")) {
+            root.shareStatus = null
+            root.shareNote = ""
+          }
           if (statusPayload.registry) {
             root.registry = statusPayload.registry
             // After a yes, the list keeps itself current: the helper asks the
@@ -644,7 +656,8 @@ Item {
           var pressed = JSON.parse(raw)
           root.shareStatus = pressed
           root._shareFor = String((root.status.profile || {}).created_at || "")
-          root.shareNote = pressed.state === "confirm" ? "" : String(pressed.message || "")
+          // A question comes with words only when it is put again: what was agreed to had changed.
+          root.shareNote = String(pressed.message || "")
           if (pressed.state === "confirm") root.shareAskedAt = Date.now()
           if (pressed.state === "uploaded") {
             root.registry = Object.assign({}, root.registry, { shared_url: pressed.url })
